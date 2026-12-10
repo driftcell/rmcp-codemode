@@ -5,6 +5,8 @@ use std::collections::HashSet;
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 
+use crate::config::SearchConfig;
+
 /// Technical singular words ending in `s` that must not be plural-stripped.
 const SINGULAR_EXCEPTIONS: &[&str] = &[
     "address",
@@ -32,6 +34,8 @@ pub struct Tokenizer {
     stop_words: HashSet<String>,
     #[cfg(feature = "search-zh")]
     zh: super::zh::Segmenter,
+    #[cfg(feature = "search-zh")]
+    zh_stop_words: HashSet<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -58,27 +62,29 @@ impl Tokenizer {
                 .collect(),
             #[cfg(feature = "search-zh")]
             zh: super::zh::Segmenter::default(),
+            #[cfg(feature = "search-zh")]
+            zh_stop_words: HashSet::new(),
         }
     }
 
-    /// Builds a Jieba-backed tokenizer with custom Han domain words.
+    /// Builds a tokenizer from the complete search configuration.
     ///
-    /// Custom words use a separate dictionary instance. In jieba-rs 0.12, custom dictionary
-    /// materialization does not preserve the default static dictionary's search-mode sub-gram
-    /// behavior, so test domain-specific recall when enabling this option.
-    #[cfg(feature = "search-zh")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "search-zh")))]
+    /// Chinese stop words and domain terms are used only when `search-zh` is enabled.
     #[must_use]
-    pub fn with_zh_domain_words<I, S, J, T>(stop_words: I, domain_words: J) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-        J: IntoIterator<Item = T>,
-        T: Into<String>,
-    {
-        let domain_words: Vec<String> = domain_words.into_iter().map(Into::into).collect();
-        let mut tokenizer = Self::new(stop_words);
-        tokenizer.zh = super::zh::Segmenter::new(&domain_words);
+    pub fn from_config(config: &SearchConfig) -> Self {
+        let tokenizer = Self::new(config.stop_words.iter().cloned());
+        #[cfg(feature = "search-zh")]
+        let tokenizer = {
+            let mut tokenizer = tokenizer;
+            tokenizer.zh_stop_words = config
+                .zh_stop_words
+                .iter()
+                .map(|word| word.trim().to_string())
+                .filter(|word| !word.is_empty())
+                .collect();
+            tokenizer.zh = super::zh::Segmenter::new(&config.zh_domain_words);
+            tokenizer
+        };
         tokenizer
     }
 
@@ -170,7 +176,10 @@ impl Tokenizer {
             TokenizeTarget::Query => self.zh.query(buf),
         };
         for word in words {
-            if !word.is_empty() && !self.stop_words.contains(word) {
+            if !word.is_empty()
+                && !self.stop_words.contains(word)
+                && !self.zh_stop_words.contains(word)
+            {
                 out.push(word.to_string());
             }
         }
