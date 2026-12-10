@@ -882,9 +882,50 @@ fn scan_type_expr(tokens: &[Token], src: &str, start: usize, stop: TypeStop) -> 
     i
 }
 
+fn is_non_expression_keyword(text: &str) -> bool {
+    matches!(
+        text,
+        "await"
+            | "break"
+            | "case"
+            | "catch"
+            | "class"
+            | "const"
+            | "continue"
+            | "debugger"
+            | "default"
+            | "delete"
+            | "do"
+            | "else"
+            | "export"
+            | "extends"
+            | "finally"
+            | "for"
+            | "function"
+            | "if"
+            | "import"
+            | "in"
+            | "instanceof"
+            | "let"
+            | "new"
+            | "of"
+            | "return"
+            | "switch"
+            | "throw"
+            | "try"
+            | "typeof"
+            | "var"
+            | "void"
+            | "while"
+            | "with"
+            | "yield"
+    )
+}
+
 fn can_precede_as_expr(tok: &Token, src: &str) -> bool {
     match tok.kind {
-        TokKind::Ident | TokKind::Number | TokKind::String | TokKind::Template => true,
+        TokKind::Ident => !is_non_expression_keyword(tok.text(src)),
+        TokKind::Number | TokKind::String | TokKind::Template => true,
         TokKind::Punct => matches!(tok.text(src), ")" | "]" | "}" | "!"),
         _ => false,
     }
@@ -956,7 +997,8 @@ mod tests {
 type PrList = LocalPr[];
 const input: tools.github.ListInput = { owner: "acme", url: "https://example.com:8080" };
 const res = (await tools.github.list(input)) as PrList;
-const first = res[0]!.title;
+const checked = res satisfies PrList;
+const first = checked[0]!.title;
 function fmt(a: string, b?: number): string {
   return `${a}:${b ?? 0}`;
 }
@@ -968,8 +1010,9 @@ return { first: fmt(first), ids: res.map(mapper) };"#;
         assert!(!js.contains("interface LocalPr"));
         assert!(!js.contains("type PrList"));
         assert!(!js.contains("as PrList"));
+        assert!(!js.contains("satisfies PrList"));
         assert!(js.contains("https://example.com:8080"), "string literals must stay intact");
-        assert!(js.contains("res[0] .title") || js.contains("res[0].title"));
+        assert!(js.contains("checked[0] .title") || js.contains("checked[0].title"));
     }
 
     #[test]
@@ -977,5 +1020,22 @@ return { first: fmt(first), ids: res.map(mapper) };"#;
         let js_in = "const a = cond ? 1 : 2;\nconst obj = { key: 'val', nested: { n: 3 } };\nreturn { a, obj };";
         let js_out = preprocess_code(js_in, true);
         assert_eq!(js_in, js_out);
+    }
+
+    #[test]
+    fn preserves_contextual_keywords_in_bindings() {
+        let cases = [
+            "const as = 40; return as;",
+            "let satisfies = 2; return satisfies;",
+            "var as = 1; return as;",
+            "function as() { return 1; } return as();",
+            "function satisfies() { return 2; } return satisfies();",
+            "const identity = (satisfies) => satisfies; return identity(2);",
+            "const { as } = { as: 1 }; return as;",
+        ];
+
+        for js_in in cases {
+            assert_eq!(preprocess_code(js_in, true), js_in, "input: {js_in}");
+        }
     }
 }
