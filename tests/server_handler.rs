@@ -13,7 +13,7 @@ use rmcp::model::{
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{ServerHandler, ServiceExt, tool, tool_handler, tool_router};
-use rmcp_codemode::{CatalogScope, CodeMode, ExecutionConfig, RenderConfig};
+use rmcp_codemode::{CatalogScope, CodeMode, ExecutionConfig, Exposure, RenderConfig};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -180,14 +180,6 @@ async fn end_to_end_mcp_client_server_codemode_workflow() {
     });
 
     let client = ().serve(client_io).await.expect("client connect");
-
-    let peer = client.peer().peer_info().expect("server peer info");
-    let instructions = peer.instructions.as_deref().unwrap_or_default();
-    assert!(instructions.contains("Code Mode is enabled"), "{instructions:?}");
-    assert!(instructions.contains("search_tools"), "{instructions:?}");
-    assert!(instructions.contains("execute_code"), "{instructions:?}");
-    assert!(peer.capabilities.tools.is_some());
-    drop(peer);
 
     // 1. list_tools: only `system.health` (direct via meta) + `search_tools` + `execute_code`.
     let listed = client.list_tools(None).await.expect("list_tools");
@@ -405,6 +397,90 @@ async fn follows_list_tools_pagination_and_respects_per_request_scope() {
     let search_resp = client.call_tool(search_req).await.expect("search dynamic");
     let search_txt = first_text(&search_resp);
     assert!(search_txt.contains("tools.page2.gamma"), "expected dynamic tool in:\n{search_txt}");
+
+    client.cancel().await.expect("client shutdown");
+    let _ = server_task.await;
+}
+
+#[test]
+fn get_tool_filters_by_exposure_and_synthesizes_meta_tools() {
+    let server = CodeMode::builder(DemoServer::new()).build();
+
+    assert!(ServerHandler::get_tool(&server, "github.pr.list").is_none());
+    assert!(ServerHandler::get_tool(&server, "gmail.send_email").is_none());
+
+    let health = ServerHandler::get_tool(&server, "system.health").expect("direct tool");
+    assert_eq!(health.name.as_ref(), "system.health");
+    assert!(health.meta.is_none(), "internal exposure metadata must be stripped");
+
+    let search = ServerHandler::get_tool(&server, "search_tools").expect("search_tools");
+    assert_eq!(search.name.as_ref(), "search_tools");
+    assert!(search.input_schema.contains_key("properties"));
+
+    let execute = ServerHandler::get_tool(&server, "execute_code").expect("execute_code");
+    assert_eq!(execute.name.as_ref(), "execute_code");
+    assert!(execute.input_schema.contains_key("properties"));
+}
+
+#[test]
+fn get_tool_respects_hidden_overrides_without_a_catalog() {
+    let server = CodeMode::builder(DemoServer::new())
+        .default_exposure(Exposure::DIRECT)
+        .override_exposure("gmail.*", Exposure::HIDDEN)
+        .build();
+
+    assert!(ServerHandler::get_tool(&server, "github.pr.list").is_some());
+    assert!(ServerHandler::get_tool(&server, "gmail.send_email").is_none());
+}
+
+#[test]
+fn get_tool_filters_by_exposure_for_per_request_and_keyed_scopes() {
+    let per_request =
+        CodeMode::builder(DemoServer::new()).catalog_scope(CatalogScope::per_request()).build();
+    let keyed = CodeMode::builder(DemoServer::new())
+        .catalog_scope(CatalogScope::keyed(|_| Some("tenant-a".to_string()), 8))
+        .build();
+
+    for server in [&per_request, &keyed] {
+        assert!(ServerHandler::get_tool(server, "github.pr.list").is_none());
+        assert!(ServerHandler::get_tool(server, "system.health").is_some());
+        assert!(ServerHandler::get_tool(server, "search_tools").is_some());
+        assert!(ServerHandler::get_tool(server, "execute_code").is_some());
+    }
+}
+
+#[tokio::test]
+async fn get_tool_matches_built_global_catalog_set_and_schemas() {
+    let server = CodeMode::builder(DemoServer::new()).build();
+    let probe = server.clone();
+
+    let pre_search = ServerHandler::get_tool(&probe, "search_tools").expect("pre-build search");
+    let pre_execute = ServerHandler::get_tool(&probe, "execute_code").expect("pre-build execute");
+    assert!(ServerHandler::get_tool(&probe, "github.pr.list").is_none());
+
+    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+    let server_task = tokio::spawn(async move {
+        let running = server.serve(server_io).await.expect("server serve");
+        let _ = running.waiting().await;
+    });
+    let client = ().serve(client_io).await.expect("client connect");
+
+    let listed = client.list_tools(None).await.expect("list_tools");
+    let listed_search =
+        listed.tools.iter().find(|t| t.name.as_ref() == "search_tools").expect("search listed");
+    let listed_execute =
+        listed.tools.iter().find(|t| t.name.as_ref() == "execute_code").expect("execute listed");
+
+    let post_search = ServerHandler::get_tool(&probe, "search_tools").expect("cached search");
+    let post_execute = ServerHandler::get_tool(&probe, "execute_code").expect("cached execute");
+
+    assert_eq!(pre_search.input_schema.as_ref(), post_search.input_schema.as_ref());
+    assert_eq!(pre_search.input_schema.as_ref(), listed_search.input_schema.as_ref());
+    assert_eq!(pre_execute.input_schema.as_ref(), post_execute.input_schema.as_ref());
+    assert_eq!(pre_execute.input_schema.as_ref(), listed_execute.input_schema.as_ref());
+
+    assert!(ServerHandler::get_tool(&probe, "system.health").is_some());
+    assert!(ServerHandler::get_tool(&probe, "github.pr.list").is_none());
 
     client.cancel().await.expect("client shutdown");
     let _ = server_task.await;

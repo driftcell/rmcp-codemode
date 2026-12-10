@@ -266,7 +266,11 @@ impl Catalog {
     }
 }
 
-fn resolve_exposure(tool: &Tool, config: &CodeModeConfig, delimiter: Option<&str>) -> Exposure {
+pub(crate) fn resolve_exposure(
+    tool: &Tool,
+    config: &CodeModeConfig,
+    delimiter: Option<&str>,
+) -> Exposure {
     // Precedence: Builder overrides (last match wins) > Tool.meta > default_exposure
     if let Some(rule) =
         config.exposure_overrides.iter().rev().find(|r| r.matches(tool.name.as_ref(), delimiter))
@@ -281,7 +285,7 @@ fn resolve_exposure(tool: &Tool, config: &CodeModeConfig, delimiter: Option<&str
     config.default_exposure
 }
 
-fn build_search_meta_tool(
+pub(crate) fn build_search_meta_tool(
     config: &CodeModeConfig,
     top_level_groups: &BTreeMap<String, usize>,
 ) -> Tool {
@@ -318,7 +322,7 @@ fn build_search_meta_tool(
     Tool::new(config.meta_tools.search_tool_name.clone(), description, schema).annotate(annotations)
 }
 
-fn build_execute_meta_tool(config: &CodeModeConfig, bindings: &[ToolBinding]) -> Tool {
+pub(crate) fn build_execute_meta_tool(config: &CodeModeConfig, bindings: &[ToolBinding]) -> Tool {
     let description = config
         .meta_tools
         .execute_tool_description
