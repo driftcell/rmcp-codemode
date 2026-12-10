@@ -47,6 +47,8 @@ struct CreatePrReq {
 struct CreatePrResp {
     /// Assigned PR number.
     number: u64,
+    /// Pull request title.
+    title: String,
     url: String,
 }
 
@@ -71,6 +73,7 @@ impl MyServer {
     async fn create_pr(&self, Parameters(req): Parameters<CreatePrReq>) -> Result<Json<CreatePrResp>, McpError> {
         Ok(Json(CreatePrResp {
             number: 42,
+            title: req.title,
             url: format!("https://github.com/{}/pull/42", req.repo),
         }))
     }
