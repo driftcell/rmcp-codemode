@@ -1,0 +1,14 @@
+[package]
+name = "rmcp-codemode-msrv-check"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+default = ["quickjs", "search", "templates"]
+quickjs = ["rmcp-codemode/quickjs"]
+search = ["rmcp-codemode/search"]
+templates = ["rmcp-codemode/templates"]
+
+[dependencies]
+rmcp-codemode = { path = "../..", default-features = false }

@@ -16,32 +16,97 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  check:
-    name: Check
+  quality:
+    name: Quality
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - name: Checkout
+      - &checkout
+        name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Install Rust
+      - &install-just
+        name: Install just
+        uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
+        with:
+          just-version: "1.59.0"
+
+      - &install-rust
+        name: Install Rust
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.100.1"
           components: clippy,rustfmt
 
-      - name: Cache Rust artifacts
+      - &cache
+        name: Cache Rust artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Format
-        run: cargo fmt --all -- --check
+        run: just fmt
 
       - name: Clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: just clippy
 
       - name: Test
-        run: cargo test --all-features
-        env:
-          RUST_BACKTRACE: "1"
+        run: just test
+
+  feature_matrix:
+    name: Features (${{ matrix.features || 'none' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - features: ""
+          - features: quickjs
+          - features: search
+          - features: templates
+          - features: quickjs,search
+          - features: quickjs,templates
+          - features: search,templates
+          - features: quickjs,search,templates
+    steps:
+      - *checkout
+      - *install-just
+      - *install-rust
+      - *cache
+      - name: Test feature combination
+        run: just test-features "${{ matrix.features }}"
+
+  msrv:
+    name: MSRV (Rust 1.88)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - *install-just
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.88.0"
+      - *cache
+      - name: Check library on MSRV
+        run: just msrv-check
+
+  check:
+    name: Check
+    if: ${{ always() }}
+    needs: [quality, feature_matrix, msrv]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require all prerequisite jobs
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf 'quality=%s\nfeature_matrix=%s\nmsrv=%s\n' \
+            "${{ needs.quality.result }}" \
+            "${{ needs.feature_matrix.result }}" \
+            "${{ needs.msrv.result }}"
+          test "${{ needs.quality.result }}" = success
+          test "${{ needs.feature_matrix.result }}" = success
+          test "${{ needs.msrv.result }}" = success
