@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1](https://github.com/driftcell/rmcp-codemode/compare/v0.1.0...v0.1.1) - 2026-12-10
+
+### Fixed
+
+- preserve javascript contextual keywords ([#4](https://github.com/driftcell/rmcp-codemode/pull/4))
+
+### Other
+
+- use pull request title in quick start ([#5](https://github.com/driftcell/rmcp-codemode/pull/5))
+- add release-plz automation
+
 ## [0.1.0] - 2026-12-10
 
 ### Added
