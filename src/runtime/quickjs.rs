@@ -1,6 +1,26 @@
-//! Embedded `rquickjs` sandbox executor with async MCP tool bridge, timeout,
-//! step budget, memory/stack limits, cooperative cancellation, policy guards,
-//! TypeScript syntax stripping, and `console.*` capture.
+//! QuickJS-backed implementation of [`CodeExecutor`].
+//!
+//! [`QuickJsExecutor`] evaluates each request in a fresh restricted `rquickjs` runtime on a
+//! blocking thread. It installs only the current catalog's tool bindings, freezes the generated
+//! namespace and `console` objects, removes shared-memory globals, and converts tool responses
+//! and return values to JSON. No JavaScript state is intentionally reused between executions.
+//!
+//! # Processing pipeline
+//!
+//! 1. Remove one outer Markdown fence and, when configured, erasable TypeScript syntax.
+//! 2. Create a fresh runtime with the configured memory and stack limits.
+//! 3. Install interrupt checks for cancellation, wall-clock deadline, and step budget.
+//! 4. Install frozen `console.*` functions and null-prototype tool namespaces.
+//! 5. Evaluate the source as an async function and bridge tool calls through [`ToolInvoker`].
+//! 6. Normalize the return value and return an [`ExecuteOutput`], including logs and errors.
+//!
+//! # Security model
+//!
+//! This is resource-constrained **in-process** execution, not an operating-system security
+//! boundary. There are no default filesystem or network APIs, but a runtime or host bug still
+//! shares the server process. Use external isolation for hostile multi-tenant workloads. Tool
+//! policies depend on accurate MCP annotations and are not authorization. See the
+//! [crate security guide](crate#security).
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -42,16 +62,50 @@ enum CaughtPhase {
 
 const TOOL_ERROR_ID_PROP: &str = "__codemode_tool_error_id";
 
-/// Sandboxed JavaScript executor backed by `rquickjs` (`quickjs-ng`).
+/// Default resource-constrained JavaScript executor backed by `rquickjs` (quickjs-ng).
 ///
-/// Each execution runs inside an isolated `tokio::task::spawn_blocking` thread with a fresh
-/// `AsyncRuntime` and restricted `AsyncContext` so synchronous JS infinite loops cannot starve
-/// Tokio worker threads and no state leaks across invocations.
+/// This type is available with `quickjs` and is installed automatically by
+/// [`CodeModeBuilder::build`](crate::CodeModeBuilder::build) when no custom executor is supplied.
+/// It is a stateless unit struct:
+/// each call to [`CodeExecutor::execute`] creates a fresh runtime and blocking task.
+///
+/// # Tool policies and errors
+///
+/// Only the supplied [`ToolBinding`] list is callable. `read_only_only` permits tools annotated
+/// `read_only_hint = true`; `deny_destructive` fails closed for unannotated tools unless they
+/// are explicitly read-only or non-destructive. Timeouts, cancellation, limits, syntax/runtime
+/// failures, and tool failures are classified with [`ExecutionErrorKind`]. An invoked tool's
+/// error kind is preserved rather than inferred from its message.
+///
+/// # Return-value conversion
+///
+/// JSON values pass through directly. `undefined` becomes `null`; `BigInt` becomes a string with
+/// a trailing `n`; `Date` becomes an ISO string; `RegExp` becomes its string form (including the
+/// pattern and flags); `Map`
+/// becomes an object with stringified keys; `Set` becomes an array; `Error` becomes an object;
+/// and circular references become `"[Circular]"`. Object properties containing functions,
+/// symbols, or `undefined` are omitted. These conversions favor predictable agent-facing JSON
+/// over preserving JavaScript identity.
+///
+/// # Cancellation
+///
+/// Cancel the supplied [`CancellationToken`](https://docs.rs/tokio-util/latest/tokio_util/sync/struct.CancellationToken.html) to interrupt both QuickJS and in-flight tool calls.
+/// Dropping the execution future alone does not guarantee that the spawned blocking task stops
+/// immediately; use the token and configured limits to bound cleanup.
+///
+/// ```rust
+/// use rmcp_codemode::QuickJsExecutor;
+///
+/// let executor = QuickJsExecutor::new();
+/// # let _ = executor;
+/// ```
 #[derive(Debug, Default, Clone, Copy)]
 pub struct QuickJsExecutor;
 
 impl QuickJsExecutor {
-    /// Creates a new [`QuickJsExecutor`].
+    /// Creates a stateless executor.
+    ///
+    /// Runtime state is created per execution, not stored in this value.
     #[must_use]
     pub const fn new() -> Self {
         Self

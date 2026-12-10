@@ -1,4 +1,40 @@
-//! Transparent `rmcp::ServerHandler` wrapper (`CodeMode<S>`) and `CodeModeBuilder<S>`.
+//! The [`CodeMode`] server wrapper and its fluent builder.
+//!
+//! [`CodeMode<S>`] implements
+//! [`rmcp::ServerHandler`](https://docs.rs/rmcp/3.13.0/rmcp/handler/server/trait.ServerHandler.html)
+//! by delegating to an inner server while
+//! changing tool discovery and invocation. It is transport-independent: use the wrapped value
+//! anywhere the original handler was used, including stdio and network services.
+//!
+//! # MCP behavior
+//!
+//! | Operation | Wrapper behavior |
+//! | --- | --- |
+//! | `list_tools` | Returns all direct tools plus synthesized meta-tools; caller pagination is ignored. `search_tools` appears only with `search`. |
+//! | `call_tool` | Handles meta-tools first, forwards direct tools, returns exposure-aware errors for known non-direct tools, and forwards unknown names to the inner server. |
+//! | `get_tool` | Uses a cached global catalog when possible; otherwise applies context-free exposure without rebuilding request-specific catalogs. |
+//! | `get_info`, `initialize`, `negotiate_initialize`, `discover` | Delegates, ensures tool capability is present, and optionally appends Code Mode instructions. |
+//! | Prompts, resources, tasks, notifications, and other methods | Forwards to the inner server unchanged. |
+//!
+//! # Catalog lifecycle and concurrency
+//!
+//! Catalogs are built lazily from all inner `list_tools` pages, up to
+//! [`CodeModeConfig::max_list_pages`]. [`CatalogScope`] selects one global snapshot, a fresh
+//! catalog per request, or bounded keyed snapshots. Clones share the inner server, immutable
+//! configuration, executor, renderer, custom searcher, and every cache. Invalidating through one
+//! clone therefore affects all clones.
+//!
+//! Cold concurrent requests can build the same catalog more than once; the first inserted global
+//! or keyed snapshot wins. Invalidation clears retained snapshots for future requests but does not
+//! cancel work already in flight. Choose [`CatalogScope::PerRequest`] when request-specific tool
+//! visibility must never be shared.
+//!
+//! # Construction and features
+//!
+//! `CodeMode::new` is the default-config shortcut with `quickjs`. [`CodeMode::builder`] is always
+//! available and is required for custom configuration or executors. With no `quickjs`, install a
+//! [`CodeExecutor`] before building. See the [crate quick start](crate#quick-start) and
+//! [feature table](crate#feature-flags).
 
 use std::borrow::Cow;
 #[cfg(feature = "search")]
@@ -44,12 +80,29 @@ use crate::runtime::{CodeExecutor, ExecuteCodeParams, ToolInvokeError, ToolInvok
 #[cfg(feature = "search")]
 use crate::search::{SearchQuery, SearchToolsParams, ToolSearcher};
 
-/// Transparent [`ServerHandler`] wrapper that enables Code Mode on any `rmcp` server.
+/// Drop-in
+/// [`ServerHandler`](https://docs.rs/rmcp/3.13.0/rmcp/handler/server/trait.ServerHandler.html)
+/// wrapper that adds progressive discovery and Code Mode execution.
 ///
-/// By default, all tools from the wrapped server are collapsed behind two meta-tools
-/// (`search_tools` and `execute_code`), while tools annotated with
-/// `meta = rmcp_codemode::meta::direct()` (or overridden via [`CodeModeBuilder`])
-/// remain directly listed and callable.
+/// By default, tools are [`Exposure::CODE_MODE_ONLY`]: hidden from direct listing, searchable
+/// when `search` is enabled, and callable under the configured JavaScript namespace. Direct tools
+/// let selected operations retain the conventional MCP interface. With default features, the
+/// wrapper synthesizes `search_tools` and `execute_code`; without `search`, only the latter is
+/// listed.
+///
+/// # Cloning and caching
+///
+/// Cloning is cheap and shares the inner server, configuration, executor, renderer, and catalog
+/// caches. It does not create an independent view of dynamic tools. Use
+/// [`invalidate_catalog`](Self::invalidate_catalog) after a global tool-set change, or select a
+/// request/keyed [`CatalogScope`] during construction. See the [module guide](self) for MCP
+/// forwarding, cold-start concurrency, and `get_tool` caveats.
+///
+/// # Construction
+///
+/// Use `CodeMode::new` for defaults with `quickjs`, or [`CodeMode::builder`] to configure the
+/// wrapper. Configuration is fixed at build time; validation and declaration helpers below build
+/// ephemeral catalogs unless their documentation explicitly mentions caching.
 pub struct CodeMode<S> {
     inner: Arc<S>,
     config: Arc<CodeModeConfig>,
@@ -77,8 +130,11 @@ impl<S> Clone for CodeMode<S> {
 }
 
 impl<S: ServerHandler> CodeMode<S> {
-    /// Wraps `inner` with default [`CodeModeConfig`] (all tools default to
-    /// [`Exposure::CODE_MODE_ONLY`], root namespace `"tools"`, delimiter `"."`).
+    /// Wraps `inner` with [`CodeModeConfig::default`] and the default QuickJS executor.
+    ///
+    /// Available with `quickjs`. Tools default to [`Exposure::CODE_MODE_ONLY`], root namespace
+    /// `tools`, and dot-delimited groups. For another executor or any custom setting, use
+    /// [`CodeMode::builder`].
     #[cfg(feature = "quickjs")]
     #[must_use]
     pub fn new(inner: S) -> Self {
@@ -98,28 +154,40 @@ impl<S: ServerHandler> CodeMode<S> {
         &self.inner
     }
 
-    /// Returns the active [`CodeModeConfig`].
+    /// Returns the immutable configuration snapshot used for catalogs and execution.
     #[must_use]
     pub fn config(&self) -> &CodeModeConfig {
         &self.config
     }
 
-    /// Drops all cached tool catalogs so subsequent requests rebuild them from
-    /// `inner.list_tools(...)`. Useful for servers whose tool set changes dynamically.
+    /// Clears global and keyed catalog snapshots shared by all clones.
+    ///
+    /// Subsequent requests fetch and compile tools again. This does not change configuration,
+    /// replace a custom searcher, or cancel a build already in flight. `PerRequest` catalogs are
+    /// not retained, so there is nothing to invalidate for that scope.
     pub async fn invalidate_catalog(&self) {
         *self.global_catalog.write().await = None;
         self.keyed_catalogs.write().await.clear();
     }
 
-    /// Drops a single cached catalog entry when using [`CatalogScope::Keyed`].
+    /// Removes exactly `key` from the shared keyed cache.
+    ///
+    /// This is a no-op for `Global` and `PerRequest` scopes and when the key is absent. The next
+    /// request with that key rebuilds its catalog.
     pub async fn invalidate_catalog_for(&self, key: &str) {
         self.keyed_catalogs.write().await.remove(key);
     }
 
-    /// Validates raw tools directly (for unit tests without needing a live `RequestContext`).
+    /// Builds an ephemeral catalog for `tools` and returns its summary when valid.
     ///
-    /// Checks for identifier collisions, namespace prefix collisions, unreachable exposure
-    /// combinations, invalid root namespaces, and dangling JSON Schema `$ref` pointers.
+    /// Checks identifier and namespace-prefix collisions, unreachable exposure, invalid root
+    /// namespace, and dangling local JSON Schema references. This does not populate a catalog
+    /// cache; with `search` it may still build the configured search index.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CodeModeError::Validation`] containing every detected problem. Structural errors
+    /// are collected during catalog compilation rather than returned one at a time.
     pub fn validate_tools(&self, tools: Vec<Tool>) -> Result<ValidationReport, CodeModeError> {
         let catalog = Catalog::build(
             tools,
@@ -133,7 +201,15 @@ impl<S: ServerHandler> CodeMode<S> {
         Ok(catalog.report())
     }
 
-    /// Compiles and validates the catalog using an existing `RequestContext<RoleServer>`.
+    /// Fetches the context's tools, obtains the configured catalog, and validates it.
+    ///
+    /// With [`CatalogScope::Global`] or `Keyed`, this may populate the corresponding shared cache.
+    /// Use [`CodeMode::validate_tools`] for a context-free check with no cache side effects.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CodeModeError::Mcp`] when the inner server cannot list tools and
+    /// [`CodeModeError::Validation`] when the resulting catalog is structurally invalid.
     pub async fn validate_with_context(
         &self,
         context: RequestContext<RoleServer>,
@@ -145,8 +221,11 @@ impl<S: ServerHandler> CodeMode<S> {
         Ok(catalog.report())
     }
 
-    /// Renders the complete TypeScript `.d.ts` declaration for all `code_mode == true` tools
-    /// given a list of raw tools (handy for snapshot testing in `cargo test`).
+    /// Renders declarations for every code-mode-enabled tool in `tools`, sorted by MCP name.
+    ///
+    /// This builds an ephemeral catalog without populating caches. It is useful for snapshots and
+    /// preflight tooling. Validation errors are not returned by this rendering helper; call
+    /// [`CodeMode::validate_tools`] first when they must be rejected.
     #[must_use]
     pub fn render_dts_for_tools(&self, tools: Vec<Tool>) -> String {
         let catalog = Catalog::build(
@@ -501,7 +580,26 @@ fn extract_text_from_blocks(blocks: &[ContentBlock]) -> String {
     blocks.iter().filter_map(extract_single_text).collect::<Vec<_>>().join("\n")
 }
 
-/// Fluent builder for constructing a configured [`CodeMode<S>`] wrapper.
+/// Fluent builder for a configured [`CodeMode<S>`] wrapper.
+///
+/// Configuration starts from [`CodeModeConfig::default`]. Each setter consumes and returns the
+/// builder, so construction is a single expression. Exposure overrides are ordered and the last
+/// match wins.
+///
+/// # Default components
+///
+/// - Executor: `QuickJsExecutor` with `quickjs`; otherwise a custom executor is mandatory.
+/// - Renderer: `AskamaRenderer` with `templates`, otherwise [`crate::render::PlainTextRenderer`].
+/// - Searcher: a new catalog-specific BM25F index with `search`, unless `CodeModeBuilder::searcher` is used.
+///
+/// # Custom dynamic catalogs
+///
+/// A custom searcher installed through `CodeModeBuilder::searcher` is shared wrapper-wide across
+/// catalog scopes and reused as-is;
+/// it is not rebuilt from each global, per-request, or keyed tool list. It must already contain
+/// the appropriate index and implement any dynamic behavior itself. For tool sets that vary by
+/// request or tenant, leave the default per-catalog BM25F backend enabled instead of sharing one
+/// fixed custom index.
 pub struct CodeModeBuilder<S> {
     inner: S,
     config: CodeModeConfigBuilder,
@@ -525,7 +623,10 @@ impl<S: ServerHandler> CodeModeBuilder<S> {
         }
     }
 
-    /// Replaces the entire [`CodeModeConfig`] via a pre-built config.
+    /// Replaces all common configuration with a pre-built [`CodeModeConfig`].
+    ///
+    /// Custom executor, renderer, and searcher selections on this builder are preserved. The
+    /// `max_list_pages` value is normalized through [`CodeModeConfig::builder`].
     #[must_use]
     pub fn config(mut self, config: CodeModeConfig) -> Self {
         let mut b = CodeModeConfig::builder()
@@ -566,7 +667,10 @@ impl<S: ServerHandler> CodeModeBuilder<S> {
         self
     }
 
-    /// Overrides [`Exposure`] for a specific tool name or glob pattern (e.g. `"github.*"`).
+    /// Appends an exposure override for an exact MCP name or prefix pattern.
+    ///
+    /// Later matching rules take precedence over earlier rules and tool metadata. See
+    /// [`ExposureRule`](crate::ExposureRule) for syntax.
     #[must_use]
     pub fn override_exposure(mut self, pattern: impl Into<String>, exposure: Exposure) -> Self {
         self.config = self.config.override_exposure(pattern, exposure);
@@ -586,7 +690,7 @@ impl<S: ServerHandler> CodeModeBuilder<S> {
         self
     }
 
-    /// Sets the maximum pagination pages followed when reading tools from `inner.list_tools()`.
+    /// Sets the maximum inner `list_tools` pages followed per build, clamped to at least one.
     #[must_use]
     pub fn max_list_pages(mut self, max_pages: usize) -> Self {
         self.config = self.config.max_list_pages(max_pages);
@@ -621,7 +725,13 @@ impl<S: ServerHandler> CodeModeBuilder<S> {
         self
     }
 
-    /// Supplies a custom [`ToolSearcher`] implementation instead of the built-in BM25F engine.
+    /// Uses a custom search backend instead of building BM25F for each catalog.
+    ///
+    /// Available with `search`. The supplied index is shared wrapper-wide and reused unchanged for
+    /// every catalog scope; it is **not** rebuilt from per-request or keyed tool lists. For tool
+    /// sets that vary by request or tenant, use the default per-catalog BM25F index rather than a
+    /// fixed custom searcher. A custom backend with interior mutability must manage its own index
+    /// lifecycle and receives no request context from [`ToolSearcher::search`].
     #[cfg(feature = "search")]
     #[must_use]
     pub fn searcher(mut self, searcher: Arc<dyn ToolSearcher>) -> Self {
@@ -629,24 +739,35 @@ impl<S: ServerHandler> CodeModeBuilder<S> {
         self
     }
 
-    /// Supplies a custom [`CodeExecutor`] implementation instead of the built-in `rquickjs` runtime.
+    /// Installs a custom execution backend.
+    ///
+    /// This overrides the QuickJS default when that feature is present and is required when it is
+    /// absent. The executor receives an unrestricted host invoker and must enforce the binding
+    /// allowlist, policies, limits, cancellation, and output bounds documented on [`CodeExecutor`].
     #[must_use]
     pub fn executor(mut self, executor: Arc<dyn CodeExecutor>) -> Self {
         self.executor = Some(executor);
         self
     }
 
-    /// Supplies a custom [`OutputRenderer`] implementation instead of the built-in Askama templates.
+    /// Installs a custom renderer instead of the feature-dependent default.
+    ///
+    /// The default is `AskamaRenderer` with `templates` and [`crate::render::PlainTextRenderer`] otherwise.
     #[must_use]
     pub fn renderer(mut self, renderer: Arc<dyn OutputRenderer>) -> Self {
         self.renderer = Some(renderer);
         self
     }
 
-    /// Builds the [`CodeMode<S>`] wrapper.
+    /// Builds the wrapper with an immutable configuration and empty catalog caches.
     ///
-    /// When the `quickjs` feature is disabled, a custom [`CodeExecutor`] must be supplied via
-    /// [`Self::executor`], otherwise this method panics.
+    /// No tools are fetched until an operation needs a catalog or an explicit validation/rendering
+    /// helper is called.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `quickjs` is disabled and [`Self::executor`] was not supplied. Install a custom
+    /// executor to use a no-default-features build.
     #[must_use]
     pub fn build(self) -> CodeMode<S> {
         let executor: Arc<dyn CodeExecutor> = match self.executor {
@@ -763,10 +884,19 @@ fn non_direct_tool_message(config: &CodeModeConfig, entry: &CatalogEntry) -> Str
 }
 
 impl<S: ServerHandler> ServerHandler for CodeMode<S> {
+    /// Returns inner server information augmented with tool capability and Code Mode instructions.
+    ///
+    /// Set [`MetaToolsConfig::append_server_instructions`] to `false` to preserve instructions
+    /// unchanged. Existing inner capabilities and information are otherwise retained.
     fn get_info(&self) -> ServerConfig {
         self.apply_code_mode_info(self.inner.get_info())
     }
 
+    /// Returns every direct tool and synthesized meta-tool in one unpaginated result.
+    ///
+    /// The request's cursor is ignored. `search_tools` is included only with `search`;
+    /// `execute_code` is always included. Internal exposure metadata is stripped from direct
+    /// tools.
     async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
@@ -780,6 +910,13 @@ impl<S: ServerHandler> ServerHandler for CodeMode<S> {
         Ok(ListToolsResult::with_all_items(tools))
     }
 
+    /// Dispatches meta-tools and enforces direct exposure before delegating to the inner server.
+    ///
+    /// Meta-tool names take precedence over inner tools. A known non-direct tool returns
+    /// `CallToolResult::error` rather than a protocol error. Guidance includes only the search and
+    /// execution surfaces available to that tool and the current build; fully hidden tools get a
+    /// generic unavailable-tool message without a JavaScript path. Unknown names are forwarded
+    /// unchanged so the inner server retains its own dynamic/custom tool behavior.
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
@@ -810,6 +947,12 @@ impl<S: ServerHandler> ServerHandler for CodeMode<S> {
         self.inner.call_tool(request, context).await
     }
 
+    /// Looks up one visible tool without performing asynchronous catalog construction.
+    ///
+    /// A cached global catalog provides the most complete answer. Otherwise this applies
+    /// context-free exposure to the inner server's `get_tool` implementation and synthesizes
+    /// meta-tools. For `PerRequest` and `Keyed`, it cannot reflect a tenant's exact tool set;
+    /// synthesized meta-tools consequently have no request-specific group hints or bindings.
     fn get_tool(&self, name: &str) -> Option<Tool> {
         if matches!(self.config.catalog_scope, CatalogScope::Global)
             && let Ok(guard) = self.global_catalog.try_read()
@@ -850,6 +993,8 @@ impl<S: ServerHandler> ServerHandler for CodeMode<S> {
         self.inner.ping(context)
     }
 
+    /// Delegates initialization, then applies the same capability/instruction augmentation as
+    /// [`ServerHandler::get_info`](https://docs.rs/rmcp/3.13.0/rmcp/handler/server/trait.ServerHandler.html#method.get_info).
     async fn initialize(
         &self,
         request: InitializeRequestParams,
@@ -859,6 +1004,7 @@ impl<S: ServerHandler> ServerHandler for CodeMode<S> {
         Ok(self.apply_code_mode_info(info))
     }
 
+    /// Delegates protocol negotiation and augments the resulting server information.
     fn negotiate_initialize(
         &self,
         request: &InitializeRequestParams,
@@ -866,10 +1012,12 @@ impl<S: ServerHandler> ServerHandler for CodeMode<S> {
         Ok(self.apply_code_mode_info(self.inner.negotiate_initialize(request)?))
     }
 
+    /// Returns the inner server's supported protocol versions unchanged.
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
         self.inner.supported_protocol_versions()
     }
 
+    /// Delegates discovery and augments discovered server information with Code Mode metadata.
     async fn discover(
         &self,
         context: RequestContext<RoleServer>,
@@ -1013,6 +1161,7 @@ impl<S: ServerHandler> ServerHandler for CodeMode<S> {
         self.inner.on_custom_notification(notification, context)
     }
 
+    /// Forwards task-state lookup to the inner server unchanged.
     fn get_task(
         &self,
         request: GetTaskParams,

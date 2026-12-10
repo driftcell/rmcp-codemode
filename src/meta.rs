@@ -1,18 +1,46 @@
-//! Helpers for attaching and parsing `rmcp-codemode` metadata on `rmcp::model::Tool`.
+//! Helpers for attaching and parsing Code Mode exposure metadata on rmcp tools.
 //!
-//! Because `rmcp 3.x`'s `#[tool(meta = ...)]` attribute accepts any expression returning
-//! `rmcp::model::MetaObject`, you can annotate tools directly at definition time:
+//! rmcp's `#[tool(meta = ...)]` attribute accepts an expression returning
+//! [`rmcp::model::MetaObject`](https://docs.rs/rmcp/3.13.0/rmcp/model/struct.MetaObject.html).
+//! Use [`direct`], [`code_mode_only`], [`all`],
+//! [`internal_code_only`], [`hidden`], or [`exposure`] to declare per-tool behavior:
 //!
-//! ```ignore
+//! ```text
 //! #[tool(
 //!     name = "system.health",
 //!     description = "Check server health",
 //!     meta = rmcp_codemode::meta::direct(),
 //! )]
-//! async fn health(&self) -> String {
-//!     "ok".into()
-//! }
+//! async fn health(&self) -> String { "ok".into() }
 //! ```
+//!
+//! The same helpers work with manually constructed tools, which also makes metadata behavior
+//! straightforward to test:
+//!
+//! ```rust
+//! use std::sync::Arc;
+//! use rmcp::model::{JsonObject, Tool};
+//! use rmcp_codemode::{Exposure, meta};
+//!
+//! let mut tool = Tool::new(
+//!     "system.health",
+//!     "Check server health",
+//!     Arc::new(JsonObject::new()),
+//! )
+//! .with_meta(meta::direct());
+//!
+//! assert_eq!(meta::parse_exposure(&tool), Some(Exposure::DIRECT));
+//!
+//! tool.meta.as_mut().unwrap().0.insert("example/owner".into(), "driftcell".into());
+//! let stripped = meta::strip_internal_meta(&tool);
+//! let remaining = stripped.meta.as_ref().expect("application metadata survives");
+//! assert!(!remaining.0.contains_key(meta::EXPOSURE_KEY));
+//! assert_eq!(remaining.0.get("example/owner"), Some(&serde_json::json!("driftcell")));
+//! ```
+//!
+//! The internal key is removed from direct tools before they are returned by the wrapped
+//! server. See the [exposure guide](crate#controlling-tool-exposure) for the preset matrix and
+//! precedence with builder overrides.
 
 use rmcp::model::{JsonObject, MetaObject, Tool};
 use serde_json::Value;
@@ -22,7 +50,12 @@ use crate::config::Exposure;
 /// Metadata key stored in `Tool.meta` (`_meta`) to declare per-tool [`Exposure`].
 pub const EXPOSURE_KEY: &str = "rmcp_codemode/exposure";
 
-/// Creates a [`MetaObject`] carrying the given [`Exposure`].
+/// Creates a
+/// [`MetaObject`](https://docs.rs/rmcp/3.13.0/rmcp/model/struct.MetaObject.html) containing an
+/// [`Exposure`] object under [`EXPOSURE_KEY`].
+///
+/// The serialized shape is `_meta["rmcp_codemode/exposure"] = { direct, search, code_mode }`.
+/// Prefer a named preset helper when one describes the desired behavior.
 #[must_use]
 pub fn exposure(exp: Exposure) -> MetaObject {
     let mut map = JsonObject::new();
@@ -31,40 +64,43 @@ pub fn exposure(exp: Exposure) -> MetaObject {
     MetaObject(map)
 }
 
-/// Creates a [`MetaObject`] marking a tool as [`Exposure::DIRECT`] (listed & directly callable).
+/// Creates a [`MetaObject`](https://docs.rs/rmcp/3.13.0/rmcp/model/struct.MetaObject.html) marking a tool as [`Exposure::DIRECT`] (listed & directly callable).
 #[must_use]
 pub fn direct() -> MetaObject {
     exposure(Exposure::DIRECT)
 }
 
-/// Creates a [`MetaObject`] marking a tool as [`Exposure::CODE_MODE_ONLY`].
+/// Creates a [`MetaObject`](https://docs.rs/rmcp/3.13.0/rmcp/model/struct.MetaObject.html) marking a tool as [`Exposure::CODE_MODE_ONLY`].
 #[must_use]
 pub fn code_mode_only() -> MetaObject {
     exposure(Exposure::CODE_MODE_ONLY)
 }
 
-/// Creates a [`MetaObject`] marking a tool as [`Exposure::ALL`] (direct + search + code_mode).
+/// Creates a [`MetaObject`](https://docs.rs/rmcp/3.13.0/rmcp/model/struct.MetaObject.html) marking a tool as [`Exposure::ALL`] (direct + search + code_mode).
 #[must_use]
 pub fn all() -> MetaObject {
     exposure(Exposure::ALL)
 }
 
-/// Creates a [`MetaObject`] marking a tool as [`Exposure::INTERNAL_CODE_ONLY`].
+/// Creates a [`MetaObject`](https://docs.rs/rmcp/3.13.0/rmcp/model/struct.MetaObject.html) marking a tool as [`Exposure::INTERNAL_CODE_ONLY`].
 #[must_use]
 pub fn internal_code_only() -> MetaObject {
     exposure(Exposure::INTERNAL_CODE_ONLY)
 }
 
-/// Creates a [`MetaObject`] marking a tool as [`Exposure::HIDDEN`].
+/// Creates a [`MetaObject`](https://docs.rs/rmcp/3.13.0/rmcp/model/struct.MetaObject.html) marking a tool as [`Exposure::HIDDEN`].
 #[must_use]
 pub fn hidden() -> MetaObject {
     exposure(Exposure::HIDDEN)
 }
 
-/// Extracts an [`Exposure`] from `tool.meta` if [`EXPOSURE_KEY`] is present.
+/// Extracts [`Exposure`] from `tool.meta` when [`EXPOSURE_KEY`] is present.
 ///
-/// Supports both the serialized [`Exposure`] JSON object and shorthand strings
-/// (`"direct"`, `"code_mode_only"`, `"all"`, `"internal_code_only"`, `"hidden"`).
+/// In addition to the serialized object, accepts `"direct"`, `"code_mode_only"`, `"all"`,
+/// `"internal_code_only"`, and `"hidden"` shorthand strings. Unknown strings, malformed
+/// objects, and missing metadata return `None`; catalog construction then applies the configured
+/// default exposure. Parsing does not reject invalid flag combinations—explicit catalog
+/// validation reports those.
 #[must_use]
 pub fn parse_exposure(tool: &Tool) -> Option<Exposure> {
     let meta = tool.meta.as_ref()?;
@@ -82,7 +118,10 @@ pub fn parse_exposure(tool: &Tool) -> Option<Exposure> {
     }
 }
 
-/// Returns a cloned [`Tool`] with the internal [`EXPOSURE_KEY`] entry stripped from `meta`.
+/// Clones a tool and removes only the internal [`EXPOSURE_KEY`] metadata entry.
+///
+/// Other application metadata is preserved. If exposure was the only entry, `meta` becomes
+/// `None`. The original tool is not modified.
 #[must_use]
 pub fn strip_internal_meta(tool: &Tool) -> Tool {
     let mut cloned = tool.clone();

@@ -1,4 +1,8 @@
-//! Compile-time checked Askama template renderer for agent-friendly text output.
+//! Askama-backed agent-facing output templates.
+//!
+//! The templates are embedded and type-checked at compile time. They add execution timing,
+//! tool-call counts, error stacks, log truncation, and follow-up hints to the base information
+//! supplied by the renderer view models. Output is unescaped plain text for MCP agents, not HTML.
 
 use askama::Template;
 
@@ -49,6 +53,10 @@ struct ExecuteResultTemplate<'a> {
 }
 
 /// Default [`OutputRenderer`] backed by compile-time Askama templates.
+///
+/// Available with `templates` and selected automatically by
+/// [`CodeModeBuilder::build`](crate::CodeModeBuilder::build). Template failures are returned as
+/// [`CodeModeError::Render`]. This stateless value can be cloned and shared freely.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct AskamaRenderer;
 

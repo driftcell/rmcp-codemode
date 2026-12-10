@@ -1,19 +1,45 @@
-//! Error types and validation diagnostics for `rmcp-codemode`.
+//! Validation diagnostics and execution error categories.
+//!
+//! The crate separates failures by the layer that handles them:
+//!
+//! | Failure | Representation |
+//! | --- | --- |
+//! | Invalid catalog structure | [`CodeModeError::Validation`] containing [`ValidationError`] values |
+//! | Schema conversion in a custom flow | [`CodeModeError::Schema`] |
+//! | Renderer failure | [`CodeModeError::Render`], mapped by the server to an internal MCP error |
+//! | Inner MCP list/fetch failure during explicit validation | [`CodeModeError::Mcp`] |
+//! | Script timeout, policy denial, tool failure, and similar expected execution outcomes | [`ExecuteOutput::error`](crate::ExecuteOutput::error) with [`ExecutionErrorKind`] |
+//! | Invalid meta-tool parameters | `rmcp::ErrorData` with invalid-parameters semantics |
+//!
+//! Catalog validation is opt-in through [`CodeMode::validate_tools`](crate::CodeMode::validate_tools)
+//! or [`CodeMode::validate_with_context`](crate::CodeMode::validate_with_context). Normal script
+//! failures do not become [`CodeModeError::Execution`]; that variant is available to custom
+//! execution flows that need a top-level error. This distinction lets an MCP client receive a
+//! structured, self-correctable execution result without losing the session.
 
 use std::fmt;
 
-/// Top-level error type returned by `rmcp-codemode` operations.
+/// Top-level error for explicit validation, schema/render extensions, and MCP conversion.
+///
+/// Most server request handling uses MCP errors or structured execution output instead. Match on
+/// the variant to decide whether to fix tool declarations, rendering code, or transport setup.
 #[derive(Debug, thiserror::Error)]
 pub enum CodeModeError {
-    /// One or more structural validation errors were detected in the tool catalog.
+    /// One or more structural errors returned by explicit catalog validation.
     #[error("catalog validation failed with {} error(s): {}", .0.len(), format_validation_errors(.0))]
     Validation(Vec<ValidationError>),
 
-    /// An error occurred while converting JSON Schema to TypeScript declarations.
+    /// JSON Schema conversion failed in a custom schema flow.
+    ///
+    /// The built-in declaration generator reports unresolved references as validation diagnostics
+    /// instead of constructing this variant.
     #[error("schema conversion error: {0}")]
     Schema(String),
 
-    /// An error occurred while executing user JavaScript in the sandbox.
+    /// A custom execution flow failed before producing structured output.
+    ///
+    /// The built-in `QuickJsExecutor` instead returns [`ExecuteOutput`](crate::ExecuteOutput) with
+    /// [`ExecutionErrorKind`] so script failures remain self-correctable by the client.
     #[error("code execution error ({kind}): {message}")]
     Execution {
         /// Structured category of execution failure.
@@ -22,7 +48,9 @@ pub enum CodeModeError {
         message: String,
     },
 
-    /// An error occurred while rendering an output template.
+    /// An [`OutputRenderer`](crate::OutputRenderer) could not produce agent-facing text.
+    ///
+    /// The server maps this to an internal MCP error rather than returning partial output.
     #[error("output rendering error: {0}")]
     Render(String),
 
@@ -35,7 +63,11 @@ fn format_validation_errors(errors: &[ValidationError]) -> String {
     errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")
 }
 
-/// Structural validation errors discovered when building or validating a tool catalog.
+/// Structural problem discovered while compiling or validating a tool catalog.
+///
+/// Each variant identifies the original MCP tool names and generated paths or references needed
+/// to fix the declaration. Collisions are never silently repaired because doing so would make
+/// the JavaScript API ambiguous.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ValidationError {
     /// Two distinct MCP tools normalized to the exact same sanitized JavaScript/TypeScript path.
@@ -96,7 +128,18 @@ pub enum ValidationError {
     },
 }
 
-/// Categorized failure reason for a sandboxed JavaScript execution.
+/// Stable, machine-readable category for an execution failure.
+///
+/// Serialized form names use `snake_case`, and [`fmt::Display`] produces the same strings.
+///
+/// ```rust
+/// use rmcp_codemode::ExecutionErrorKind;
+///
+/// let kind = ExecutionErrorKind::ToolCallLimit;
+/// assert_eq!(kind.to_string(), "tool_call_limit");
+/// assert_eq!(serde_json::to_string(&kind)?, "\"tool_call_limit\"");
+/// # Ok::<(), serde_json::Error>(())
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecutionErrorKind {

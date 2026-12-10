@@ -1,4 +1,97 @@
-//! Tool search abstractions and built-in BM25F implementation.
+//! Tool discovery with exact lookup, namespace filters, and fielded BM25F ranking.
+//!
+//! This module is available with `search`. [`CodeMode`](crate::CodeMode) automatically builds a
+//! [`Bm25fSearcher`] for tools whose [`Exposure::search`](crate::Exposure::search) flag is true;
+//! the types here are also useful for standalone indexes and custom backends.
+//!
+//! # Query modes
+//!
+//! [`SearchQuery`] and the `search_tools` parameters support four related modes:
+//!
+//! | Input | Behavior |
+//! | --- | --- |
+//! | Non-empty `tools` list | Exact lookup by original MCP name, full JS path, or JS path without the root. Bypasses keyword/group ranking and reports missing names. |
+//! | `query` containing `*` and no whitespace | Group filter such as `github.*` or `github.pr.*`; `*` alone browses all groups. |
+//! | `group` with or without a keyword query | Restrict candidates by a case-insensitive group-segment prefix, then browse or rank within it. |
+//! | Ordinary non-blank `query` | OR matching across tokenized terms, ranked by BM25F. A query containing only removed terms returns no hits. |
+//! | Missing, empty, or whitespace-only `query` | Browse candidates in deterministic JS-path order. |
+//!
+//! Exact lookup takes precedence over all other modes. Group filters accept an optional root
+//! namespace and trailing `.*`. Results are truncated to a limit clamped between one and
+//! [`SearchConfig::max_limit`](crate::SearchConfig::max_limit); [`SearchOutcome::total_matched`]
+//! remains the pre-truncation count. Exact and browse hits have score `1.0`; keyword hits use
+//! descending BM25F score with JS path as the deterministic tie-breaker.
+//!
+//! # Standalone example
+//!
+//! ```rust
+//! use std::sync::Arc;
+//! use rmcp::model::{JsonObject, Tool};
+//! use rmcp_codemode::{
+//!     Bm25fSearcher, IndexedTool, SearchConfig, SearchQuery, ToolSearcher,
+//! };
+//!
+//! let entry = IndexedTool {
+//!     tool: Tool::new(
+//!         "github.pr.list",
+//!         "List pull requests in a repository",
+//!         Arc::new(JsonObject::new()),
+//!     ),
+//!     js_path: "tools.github.pr.list".into(),
+//!     group_segments: vec!["github".into(), "pr".into()],
+//! };
+//! let searcher = Bm25fSearcher::build(vec![entry], SearchConfig::default(), "tools");
+//! let outcome = searcher.search(&SearchQuery {
+//!     query: Some("pull request".into()),
+//!     ..SearchQuery::default()
+//! });
+//!
+//! assert_eq!(outcome.total_matched, 1);
+//! assert_eq!(outcome.hits[0].mcp_name, "github.pr.list");
+//! assert!(outcome.hits[0].score > 0.0);
+//! ```
+//!
+//! # Indexed fields and output formats
+//!
+//! BM25F indexes four weighted fields: MCP name/groups/title, description, schema property and
+//! definition names, and schema descriptions. Defaults and tuning guidance are documented on
+//! [`SearchConfig`](crate::SearchConfig) and [`Bm25fWeights`](crate::Bm25fWeights).
+//!
+//! The MCP meta-tool can render concise summaries or detailed TypeScript declarations. Search
+//! backends return [`SearchOutcome`]; [`OutputRenderer`](crate::OutputRenderer) and the catalog
+//! handle presentation. This separation also lets custom renderers reuse a different backend.
+//!
+//! # Chinese and Unicode text
+//!
+//! [`Tokenizer`] applies NFKD normalization, removes combining marks, lowercases text, splits
+//! identifiers, and conservatively normalizes English plurals. Without `search-zh`, Han, Kana,
+//! and Hangul runs become overlapping bigrams (or one token for a single character). With
+//! `search-zh`, Han runs use Jieba search-mode indexing and precise query segmentation; Kana and
+//! Hangul retain bigram fallback.
+//!
+//! ```rust
+//! use rmcp_codemode::SearchConfig;
+//!
+//! let config = SearchConfig::builder()
+//!     .zh_domain_words(["工作项", "流水线", "合并请求"])
+//!     .zh_stop_words(["的", "了", "和"])
+//!     .build();
+//! let tokenizer = rmcp_codemode::Tokenizer::from_config(&config);
+//! # let _ = tokenizer;
+//! ```
+//!
+//! The Chinese fields are inert without `search-zh`. Up to eight normalized custom domain-word
+//! sets are cached process-wide, so rebuilding request catalogs does not repeatedly construct
+//! the same dictionary.
+//!
+//! # Custom backends
+//!
+//! Implement [`ToolSearcher`] and install it with
+//! [`CodeModeBuilder::searcher`](crate::CodeModeBuilder::searcher). A builder-supplied searcher
+//! is shared wrapper-wide rather than rebuilt for every catalog; prepare its index for the tool
+//! set. For tool sets that vary by request or tenant, prefer the default per-catalog BM25F index.
+//! A custom backend with interior mutability must manage its own lifecycle and receives no request
+//! context from the search trait.
 
 pub mod bm25f;
 pub mod tokenizer;
@@ -15,6 +108,10 @@ pub use tokenizer::Tokenizer;
 use crate::config::SearchFormat;
 
 /// A single tool prepared for indexing by a [`ToolSearcher`].
+///
+/// Entries passed to [`Bm25fSearcher::build`] should already be searchable. `js_path` includes
+/// the root namespace, while `group_segments` excludes both that root and the final function
+/// segment; keeping these forms consistent makes exact and group queries predictable.
 #[derive(Debug, Clone)]
 pub struct IndexedTool {
     /// Original `rmcp::model::Tool` declaration.
@@ -41,19 +138,22 @@ pub struct SearchToolsParams {
     /// Output verbosity: `"concise"` (default) or `"detailed"` (full `.d.ts`).
     #[serde(default)]
     pub format: Option<SearchFormat>,
-    /// Maximum number of results to return.
+    /// Maximum number of results. The built-in backend clamps this to `1..=max_limit`.
     #[serde(default)]
     pub limit: Option<usize>,
 }
 
-/// Internal search query passed to [`ToolSearcher::search`].
+/// Backend-neutral query passed to [`ToolSearcher::search`].
+///
+/// This is the programmatic counterpart of [`SearchToolsParams`], without presentation options.
+/// See the [query-mode table](crate::search#query-modes) for precedence and examples.
 #[derive(Debug, Default, Clone)]
 pub struct SearchQuery {
     /// Optional keyword query string. Non-blank text with no searchable terms returns zero hits.
     pub query: Option<String>,
     /// Optional group prefix/glob filter.
     pub group: Option<String>,
-    /// Optional exact tool name list.
+    /// Optional exact-name list. A non-empty list takes precedence over `query` and `group`.
     pub tools: Option<Vec<String>>,
     /// Optional result limit override.
     pub limit: Option<usize>,
@@ -66,7 +166,7 @@ pub struct SearchHit {
     pub mcp_name: String,
     /// Sanitized JS/TS path including root namespace.
     pub js_path: String,
-    /// Relevance score (higher is more relevant).
+    /// Relevance score. Exact and browse hits use `1.0`; keyword hits use positive BM25F scores.
     pub score: f64,
 }
 
@@ -83,8 +183,21 @@ pub struct SearchOutcome {
     pub resolved_group: Option<String>,
 }
 
-/// Pluggable search backend for `search_tools`.
+/// Pluggable synchronous backend for `search_tools`.
+///
+/// Implementations should honor the documented [`SearchQuery`] precedence: non-empty exact
+/// `tools`, inline group glob, explicit group filtering, then tokenless-query versus browse or
+/// ranked retrieval. Clamp limits, return pre-truncation totals, populate `not_found` for exact
+/// misses, and use deterministic ordering so agents receive stable results.
+///
+/// The trait is synchronous because BM25F lookup is in-memory. A backend that performs network
+/// I/O should move that work into index construction or otherwise avoid blocking the server's
+/// async executor.
 pub trait ToolSearcher: Send + Sync {
-    /// Searches the indexed tools and returns ranked hits.
+    /// Searches the backend's current immutable index.
+    ///
+    /// This method cannot rebuild its index from a request context. A builder-installed backend is
+    /// shared wrapper-wide; use the default per-catalog BM25F index for request-varying tool sets
+    /// or manage a custom backend's interior index lifecycle explicitly.
     fn search(&self, query: &SearchQuery) -> SearchOutcome;
 }

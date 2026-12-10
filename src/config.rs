@@ -1,4 +1,31 @@
-//! Configuration types and ergonomic Builders for `rmcp-codemode`.
+//! Configuration types and builders for catalogs, discovery, execution, and rendering.
+//!
+//! Most applications configure the wrapper fluently through [`CodeModeBuilder`](crate::CodeModeBuilder)
+//! rather than constructing [`CodeModeConfig`] field by field. The standalone builders are useful
+//! when a configuration is shared between servers or tests.
+//!
+//! # Exposure and precedence
+//!
+//! [`Exposure`] controls three independent surfaces. Its default is code-mode-only so wrapping a
+//! server does not continue to expose every full schema through `tools/list`. Builder overrides
+//! take precedence over [`meta`](crate::meta) declarations, which take precedence over
+//! [`CodeModeConfig::default_exposure`]. Later matching override rules win.
+//!
+//! # Defaults and mutation
+//!
+//! Each configuration type documents its defaults and normalization. Builders clamp only the
+//! values explicitly documented; they do not perform catalog validation. Changing a Rust
+//! configuration value after a [`Catalog`](crate::Catalog) has been built does not retroactively
+//! update that catalog's search index, generated declarations, or bindings. Install the new
+//! configuration when constructing the wrapper and invalidate/rebuild catalogs when tool data or
+//! request-specific inputs change.
+//!
+//! # Feature-independent configuration
+//!
+//! [`SearchConfig`] and [`ExecutionConfig`] exist in every feature combination so applications can
+//! share setup code. Search settings affect the built-in index only with `search`; Jieba settings
+//! additionally require `search-zh`. Execution settings are a contract passed to custom executors
+//! even without `quickjs`.
 
 use std::fmt;
 use std::sync::Arc;
@@ -8,26 +35,38 @@ use rmcp::service::{RequestContext, RoleServer};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// Orthogonal visibility and invocation controls for an MCP tool.
+/// Orthogonal visibility and invocation controls for one MCP tool.
 ///
-/// When a server is wrapped in [`crate::CodeMode`], tools default to
-/// [`Exposure::CODE_MODE_ONLY`] so `tools/list` stays compact. Individual tools
-/// or groups can override this via `Tool.meta` (see [`crate::meta`]) or via
-/// [`crate::CodeModeBuilder`].
+/// Tools default to [`Exposure::CODE_MODE_ONLY`] when wrapped in [`CodeMode`](crate::CodeMode).
+/// Use the constants for common combinations or the `with_*` methods for a custom combination.
+/// See the [exposure matrix](crate#controlling-tool-exposure) for all presets.
+///
+/// `search = true` with both other flags false is invalid because an agent could discover a tool
+/// without any way to invoke it. [`Exposure::is_valid`] detects that combination and catalog
+/// validation reports it.
+///
+/// ```rust
+/// use rmcp_codemode::Exposure;
+///
+/// let exposure = Exposure::DIRECT.with_search(true).with_code_mode(true);
+/// assert_eq!(exposure, Exposure::ALL);
+/// assert!(exposure.is_valid());
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Exposure {
     /// If `true`, the tool is listed in MCP `tools/list` and directly callable via `tools/call`.
     /// If `false`, the tool is hidden from `tools/list` and direct `tools/call` is rejected.
     pub direct: bool,
-    /// If `true`, the tool is indexed and discoverable via `search_tools`.
+    /// If `true`, the tool is indexed and discoverable via `search_tools` when `search` is enabled.
+    /// The flag has no discovery effect without that feature.
     pub search: bool,
     /// If `true`, the tool is bound and callable inside `execute_code`.
     pub code_mode: bool,
 }
 
 impl Exposure {
-    /// Default for Code Mode: hidden from `tools/list`, discoverable via `search_tools`,
-    /// and callable inside `execute_code`.
+    /// Default for Code Mode: hidden from `tools/list`, discoverable via `search_tools` with
+    /// `search`, and callable inside `execute_code`.
     pub const CODE_MODE_ONLY: Self = Self { direct: false, search: true, code_mode: true };
 
     /// Classic direct MCP tool: listed in `tools/list` and directly callable, excluded from Code Mode.
@@ -63,7 +102,10 @@ impl Exposure {
         self
     }
 
-    /// Returns `true` if the combination is reachable (not `search=true` with both `direct=false` and `code_mode=false`).
+    /// Returns whether this combination leaves every searchable tool callable.
+    ///
+    /// The only invalid combination is `search = true` with both `direct = false` and
+    /// `code_mode = false`.
     #[must_use]
     pub const fn is_valid(self) -> bool {
         !(self.search && !self.direct && !self.code_mode)
@@ -76,26 +118,49 @@ impl Default for Exposure {
     }
 }
 
-/// Custom function type used by [`NamespaceStrategy::Custom`] to split raw tool names into segments.
+/// Shared closure that splits a raw MCP tool name into `[group..., function]` segments.
+///
+/// Used by [`NamespaceStrategy::Custom`]. Returned segments are filtered for emptiness and then
+/// sanitized by declaration generation; an empty result falls back to one flat raw-name segment.
 pub type NamespaceSplitter = Arc<dyn Fn(&str) -> Vec<String> + Send + Sync>;
 
-/// Custom function type used by [`CatalogScope::Keyed`] to extract a tenant/session cache key
-/// from an incoming `RequestContext<RoleServer>`.
+/// Shared closure extracting a tenant/session cache key from an incoming server request.
+///
+/// Return `None` to build that request's catalog without cross-request caching. Keys must not mix
+/// callers that can receive different tool sets or authorization scopes.
 pub type CatalogKeyExtractor =
     Arc<dyn Fn(&RequestContext<RoleServer>) -> Option<String> + Send + Sync>;
 
-/// Caching scope for the compiled tool [`crate::Catalog`].
+/// Caching scope for a compiled tool [`Catalog`](crate::Catalog).
 ///
-/// For single-tenant stdio servers whose tool catalog is identical across all requests,
-/// [`CatalogScope::Global`] (the default) builds the catalog once and reuses it.
-/// For multi-tenant Streamable HTTP servers where `inner.list_tools()` filters tools per
-/// caller (e.g. via `Authorization` or `Mcp-Session-Id` in `RequestContext::extensions`),
-/// use [`CatalogScope::PerRequest`] or [`CatalogScope::Keyed`].
+/// | Scope | Behavior | Choose when |
+/// | --- | --- | --- |
+/// | `Global` (default) | Lazily builds one snapshot shared by requests and clones | The inner tool set is stable or explicitly invalidated |
+/// | `PerRequest` | Rebuilds for every operation that needs a catalog; no cross-request reuse | Tools vary by caller/request and caching would be unsafe |
+/// | `Keyed` | Builds and caches by tenant/session key, with bounded entries | A bounded number of callers have distinct stable tool sets |
 ///
-/// `ServerHandler::get_tool` is synchronous and has no request context. For
-/// `PerRequest` and `Keyed`, it reports the context-free exposure policy—the
-/// meta-tools plus tools whose resolved exposure is `direct`—rather than a
-/// tenant's exact `list_tools` set.
+/// For keyed catalogs, `None` from the extractor means an uncached build, `max_entries = 0` is
+/// treated as one, and eviction at capacity is arbitrary rather than LRU. Concurrent cold
+/// requests may perform duplicate builds; invalidation does not cancel builds already in flight.
+/// Size `max_entries` for the expected active tenants; for unbounded or untrusted key cardinality,
+/// `PerRequest` avoids retaining attacker-selected keys and is often safer.
+///
+/// ```rust
+/// use rmcp_codemode::CatalogScope;
+///
+/// fn tenant_scope() -> CatalogScope {
+///     CatalogScope::keyed(
+///         |_context| todo!("extract a stable tenant key from the request"),
+///         32,
+///     )
+/// }
+/// ```
+///
+/// # `get_tool` limitation
+///
+/// `ServerHandler::get_tool` is synchronous and has no request context. For `PerRequest` and
+/// `Keyed`, it reports context-free exposure policy—meta-tools plus tools whose statically
+/// resolved exposure is direct—rather than a tenant's exact `list_tools` set.
 #[derive(Clone, Default)]
 pub enum CatalogScope {
     /// Single process-wide cached catalog shared across all requests (default).
@@ -150,7 +215,25 @@ impl fmt::Debug for CatalogScope {
     }
 }
 
-/// Strategy for grouping MCP tool names into nested TypeScript/JavaScript namespaces.
+/// Strategy for grouping raw MCP tool names into JavaScript/TypeScript namespaces.
+///
+/// The default splits on `.`: `github.pr.create` becomes `tools.github.pr.create(...)`.
+/// Splitting happens before identifier sanitization. Empty delimiter segments are removed; an
+/// empty delimiter behaves like [`NamespaceStrategy::Flat`], and an empty custom result falls
+/// back to the raw name as one segment.
+///
+/// ```rust
+/// use rmcp_codemode::NamespaceStrategy;
+///
+/// assert_eq!(
+///     NamespaceStrategy::default().split("github.pr.create"),
+///     ["github", "pr", "create"],
+/// );
+/// let slash = NamespaceStrategy::custom(|name| {
+///     name.split('/').map(str::to_string).collect::<Vec<_>>()
+/// });
+/// assert_eq!(slash.split("github/pr/create"), ["github", "pr", "create"]);
+/// ```
 #[derive(Clone)]
 pub enum NamespaceStrategy {
     /// Split tool names on a delimiter (default `"."`) into nested namespaces.
@@ -191,7 +274,10 @@ impl NamespaceStrategy {
         Self::Custom(Arc::new(f))
     }
 
-    /// Splits a raw MCP tool name into raw path segments `[group..., fn_name]`.
+    /// Splits a raw MCP name into unsanitized `[group..., function]` segments.
+    ///
+    /// Use [`sanitize_identifier`](crate::sanitize_identifier) on each result when constructing
+    /// declarations manually. Empty returned segments are filtered.
     #[must_use]
     pub fn split(&self, raw_name: &str) -> Vec<String> {
         match self {
@@ -233,17 +319,34 @@ impl fmt::Debug for NamespaceStrategy {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SearchFormat {
-    /// Return tool names, descriptions, and annotation hints only (default).
+    /// Return tool names, JavaScript paths, descriptions, and renderer-supported annotation hints.
+    ///
+    /// This is the default. The plain-text fallback omits annotation badges.
     #[default]
     Concise,
     /// Return deduplicated TypeScript `.d.ts` declarations for matched tools.
     Detailed,
 }
 
-/// Field weights and saturation parameters for BM25F tool search.
+/// Field weights, length normalization, and term saturation for BM25F search.
+///
+/// Defaults:
+///
+/// | Parameter | Value | Parameter | Value |
+/// | --- | ---: | --- | ---: |
+/// | `name` | 3.0 | `description` | 1.5 |
+/// | `schema_names` | 1.2 | `schema_descriptions` | 0.8 |
+/// | `b_name` | 0.3 | `b_description` | 0.6 |
+/// | `b_schema_names` | 0.4 | `b_schema_descriptions` | 0.7 |
+/// | `k1` | 1.2 | | |
+///
+/// Increase a field weight to boost matches in that field. `b` controls field-length
+/// normalization (conventionally `0..=1`) and `k1` controls term-frequency saturation. Values are
+/// passed to the scoring formula without validation, so tune them deliberately and test ranking
+/// against representative queries.
 #[derive(Debug, Clone)]
 pub struct Bm25fWeights {
-    /// Weight for tool name, namespace segments, and `annotations.title`.
+    /// Weight for tool name, namespace segments, `Tool::title`, and `annotations.title`.
     pub name: f64,
     /// Weight for tool-level `description`.
     pub description: f64,
@@ -279,7 +382,21 @@ impl Default for Bm25fWeights {
     }
 }
 
-/// Configuration for `search_tools` and BM25F indexing.
+/// Configuration for `search_tools` and the built-in BM25F index.
+///
+/// Defaults are concise output, a limit of 10, a maximum limit of 30, group hints enabled,
+/// [`Bm25fWeights::default`], [`DEFAULT_STOP_WORDS`], [`DEFAULT_ZH_STOP_WORDS`], and no custom
+/// domain words. Use [`SearchConfig::builder`] to replace individual settings.
+///
+/// The builder clamps both limits to at least one and then clamps `default_limit` to
+/// `max_limit`. Direct field mutation of `max_limit` to zero is also treated as one by the
+/// built-in backend. `stop_words` is independent of `zh_stop_words`; replacing one does not
+/// replace the other. Chinese fields remain present without `search-zh` but have no effect.
+///
+/// A built [`CodeMode`](crate::CodeMode) has immutable configuration. To apply a different search
+/// configuration, construct a new wrapper or call [`Catalog::build`](crate::Catalog::build) with
+/// the new configuration. Catalog invalidation only refreshes tool data under the existing
+/// configuration.
 #[derive(Debug, Clone)]
 pub struct SearchConfig {
     /// Default output format when the caller omits `format`.
@@ -288,16 +405,22 @@ pub struct SearchConfig {
     pub default_limit: usize,
     /// Hard upper bound on `limit`. Zero is treated as one, including direct field mutation.
     pub max_limit: usize,
-    /// Whether to append top-level group counts to `search_tools`'s tool description.
+    /// Whether to append searchable top-level group counts to the `search_tools` description.
+    ///
+    /// Defaults to `true`. Hints are computed when the catalog is built.
     pub inject_group_hints: bool,
     /// BM25F field weights and parameters.
     pub weights: Bm25fWeights,
-    /// General stop words removed during tokenization.
+    /// General stop words removed during tokenization. Defaults to [`DEFAULT_STOP_WORDS`].
     pub stop_words: Vec<String>,
-    /// Chinese function words removed from Jieba tokens. Used only with `search-zh`.
+    /// Chinese function words removed from Jieba tokens with `search-zh`.
+    ///
+    /// Defaults to [`DEFAULT_ZH_STOP_WORDS`]; inert without that feature.
     pub zh_stop_words: Vec<String>,
-    /// Han domain terms added to the Jieba dictionary. Used only with `search-zh`.
-    /// Up to eight normalized domain-word sets are cached process-wide.
+    /// Han-only domain terms added to Jieba with `search-zh`; empty by default and otherwise inert.
+    ///
+    /// Terms are trimmed, normalized as a set, and cached process-wide with at most eight custom
+    /// dictionaries. Non-Han terms are ignored when the segmenter is materialized.
     pub zh_domain_words: Vec<String>,
 }
 
@@ -350,14 +473,14 @@ impl SearchConfigBuilder {
         self
     }
 
-    /// Sets the default result limit.
+    /// Sets the default result limit, clamped to at least one and later to `max_limit`.
     #[must_use]
     pub fn default_limit(mut self, limit: usize) -> Self {
         self.inner.default_limit = limit.max(1);
         self
     }
 
-    /// Sets the maximum allowed result limit.
+    /// Sets the maximum allowed result limit, clamped to at least one.
     #[must_use]
     pub fn max_limit(mut self, limit: usize) -> Self {
         self.inner.max_limit = limit.max(1);
@@ -378,7 +501,10 @@ impl SearchConfigBuilder {
         self
     }
 
-    /// Replaces the stop-word list.
+    /// Replaces general stop words, lowercasing each entry.
+    ///
+    /// This does not change [`SearchConfig::zh_stop_words`]. Use normalized singular terms for the
+    /// most predictable match with the tokenizer pipeline.
     #[must_use]
     pub fn stop_words<I, S>(mut self, words: I) -> Self
     where
@@ -389,7 +515,10 @@ impl SearchConfigBuilder {
         self
     }
 
-    /// Replaces the Chinese stop-word list used with `search-zh`.
+    /// Replaces Chinese stop words used with `search-zh`.
+    ///
+    /// Entries are trimmed and empty entries removed. Replacing this list removes the Chinese
+    /// defaults; it does not change general [`SearchConfig::stop_words`].
     #[must_use]
     pub fn zh_stop_words<I, S>(mut self, words: I) -> Self
     where
@@ -405,7 +534,10 @@ impl SearchConfigBuilder {
         self
     }
 
-    /// Replaces the Han domain terms added to Jieba with `search-zh`.
+    /// Replaces Han domain terms added to Jieba with `search-zh`.
+    ///
+    /// Entries are trimmed and empty entries removed. Dictionary materialization additionally
+    /// rejects non-Han terms and deduplicates the complete set.
     #[must_use]
     pub fn zh_domain_words<I, S>(mut self, words: I) -> Self
     where
@@ -425,7 +557,7 @@ impl SearchConfigBuilder {
         self
     }
 
-    /// Builds the [`SearchConfig`].
+    /// Builds the configuration and clamps `default_limit` down to `max_limit` if necessary.
     #[must_use]
     pub fn build(mut self) -> SearchConfig {
         if self.inner.default_limit > self.inner.max_limit {
@@ -435,29 +567,65 @@ impl SearchConfigBuilder {
     }
 }
 
-/// Configuration for sandboxed JavaScript execution in `execute_code`.
+/// Resource limits, tool policies, and preprocessing for `execute_code`.
+///
+/// # Defaults
+///
+/// | Setting | Default | Setting | Default |
+/// | --- | ---: | --- | ---: |
+/// | `timeout` | 10 seconds | `max_steps` | 10,000 interrupt callbacks |
+/// | `memory_limit` | 64 MiB | `max_stack_size` | 1 MiB |
+/// | `max_tool_calls` | 50 | `max_console_entries` | 200 |
+/// | `max_console_bytes` | 32 KiB | `strip_typescript` | `true` |
+/// | `read_only_only` | `false` | `deny_destructive` | `false` |
+///
+/// `max_steps = 0` disables the step limit, `max_tool_calls = 0` denies every tool call, and a
+/// zero console entry/byte budget starts truncation immediately. Within `ExecutionConfig`, other
+/// zero values are passed to
+/// the executor without builder normalization; do not treat them as portable “unlimited” flags.
+///
+/// The policy flags are annotation-based guards, not authorization. `read_only_only` accepts only
+/// explicit `read_only_hint = true`. `deny_destructive` fails closed unless a tool is explicitly
+/// read-only or non-destructive. A custom [`CodeExecutor`](crate::CodeExecutor) is responsible for
+/// enforcing these settings in its own runtime.
+///
+/// ```rust
+/// use std::time::Duration;
+/// use rmcp_codemode::ExecutionConfig;
+///
+/// let execution = ExecutionConfig::builder()
+///     .timeout(Duration::from_secs(5))
+///     .max_tool_calls(20)
+///     .deny_destructive(true)
+///     .build();
+/// assert_eq!(execution.timeout, Duration::from_secs(5));
+/// assert_eq!(execution.max_tool_calls, 20);
+/// assert!(execution.deny_destructive);
+/// ```
 #[derive(Debug, Clone)]
 pub struct ExecutionConfig {
     /// Maximum wall-clock duration for a single execution.
     pub timeout: Duration,
-    /// Maximum QuickJS interrupt-handler callback ticks per execution.
+    /// Maximum QuickJS interrupt-handler callback ticks per execution; `0` disables this limit.
     ///
-    /// QuickJS invokes the interrupt handler periodically (roughly every 10,000 VM
-    /// bytecode operations), so `10_000` ticks bounds pure-CPU loops cleanly while
-    /// leaving ample headroom for normal orchestration scripts. Set to `0` to disable.
+    /// This counts engine interrupt callbacks, not source statements or a stable number of VM
+    /// instructions. Use the wall-clock timeout as the primary CPU-loop deadline as well.
     pub max_steps: u64,
     /// Maximum QuickJS heap memory in bytes.
     pub memory_limit: usize,
     /// Maximum QuickJS call stack size in bytes.
     pub max_stack_size: usize,
-    /// Maximum number of MCP tool calls allowed within one execution.
+    /// Maximum MCP tool invocations per execution. `0` denies every tool call.
     pub max_tool_calls: usize,
-    /// Maximum number of `console.*` entries captured.
+    /// Maximum captured `console.*` entries. `0` marks log output truncated before the first entry.
     pub max_console_entries: usize,
-    /// Maximum total UTF-8 bytes retained across all `console.*` entries.
-    /// A truncation marker is appended after clipping and is not included in this budget.
+    /// Maximum total UTF-8 message bytes retained across `console.*` entries.
+    ///
+    /// A truncation marker is additional to this budget. Zero starts truncation immediately.
     pub max_console_bytes: usize,
-    /// Optional policy guard: if `true`, only tools with `read_only_hint == Some(true)` may be called.
+    /// Whether to permit only tools explicitly annotated `read_only_hint = true`.
+    ///
+    /// Unannotated and explicitly non-read-only tools are blocked when enabled.
     pub read_only_only: bool,
     /// Optional fail-closed policy guard: if `true`, blocks any tool that is NOT explicitly
     /// marked safe (`read_only_hint == Some(true)` or `destructive_hint == Some(false)`),
@@ -509,7 +677,7 @@ impl ExecutionConfigBuilder {
         self
     }
 
-    /// Sets the maximum QuickJS interrupt-handler step ticks.
+    /// Sets the step budget in QuickJS interrupt callbacks; `0` disables this limit.
     #[must_use]
     pub fn max_steps(mut self, max_steps: u64) -> Self {
         self.inner.max_steps = max_steps;
@@ -569,7 +737,9 @@ impl ExecutionConfigBuilder {
         self
     }
 
-    /// Enables or disables lightweight TypeScript syntax & Markdown fence stripping before QuickJS eval.
+    /// Enables or disables lightweight TypeScript syntax erasure before QuickJS evaluation.
+    ///
+    /// One outer Markdown fence is always removed independently of this setting.
     #[must_use]
     pub fn strip_typescript(mut self, enable: bool) -> Self {
         self.inner.strip_typescript = enable;
@@ -583,7 +753,12 @@ impl ExecutionConfigBuilder {
     }
 }
 
-/// Naming and description settings for the synthesized meta-tools.
+/// Naming, descriptions, and server-instruction settings for synthesized meta-tools.
+///
+/// Defaults to `search_tools` and `execute_code`, built-in descriptions, and appending a concise
+/// usage note to server instructions. Names should be distinct and must not collide with inner
+/// tool names: meta-tool names take precedence in `call_tool`, and no uniqueness validation is
+/// performed here. A custom search description may still receive generated group hints.
 #[derive(Debug, Clone)]
 pub struct MetaToolsConfig {
     /// Tool name for discovery (default `"search_tools"`).
@@ -594,7 +769,7 @@ pub struct MetaToolsConfig {
     pub search_tool_description: Option<String>,
     /// Optional custom description for `execute_code`.
     pub execute_tool_description: Option<String>,
-    /// Whether to append a concise Code Mode usage note to `ServerConfig::instructions`.
+    /// Whether to append Code Mode usage guidance to `ServerConfig::instructions` (default `true`).
     pub append_server_instructions: bool,
 }
 
@@ -610,7 +785,12 @@ impl Default for MetaToolsConfig {
     }
 }
 
-/// Output rendering configuration for `search_tools` and `execute_code`.
+/// Output formatting, optional structured content, and rendered-result truncation.
+///
+/// Structured-content flags default to `false`, JSON pretty-printing to `true`, and
+/// `max_result_bytes` to 64 KiB. Structured search content has `total_matched`, `hits`,
+/// `not_found`, and `group` fields; structured execution content is the complete
+/// [`ExecuteOutput`](crate::ExecuteOutput). Neither is truncated by `max_result_bytes`.
 #[derive(Debug, Clone)]
 pub struct RenderConfig {
     /// Whether to attach the full `ExecuteOutput` as `CallToolResult::structured_content`.
@@ -618,7 +798,7 @@ pub struct RenderConfig {
     pub include_structured_execute_result: bool,
     /// Whether to also populate `CallToolResult::structured_content` alongside rendered text for `search_tools`.
     pub include_structured_search_result: bool,
-    /// Whether to pretty-print JSON result payloads inside the rendered execution output.
+    /// Whether to pretty-print rendered result JSON (default `true`).
     pub pretty_json_result: bool,
     /// Maximum UTF-8 byte length of the serialized JSON return payload rendered into text output.
     ///
@@ -689,7 +869,28 @@ impl RenderConfigBuilder {
     }
 }
 
-/// An exposure override rule matching either an exact tool name or a glob prefix (e.g. `"github.*"`).
+/// Ordered exposure override for exact names and prefix patterns.
+///
+/// Patterns match original MCP tool names, not sanitized JavaScript paths:
+///
+/// | Pattern | Meaning |
+/// | --- | --- |
+/// | `*` | Every tool |
+/// | `github.*` | `github` itself or names below `github` using the configured delimiter |
+/// | `github*` | Raw string prefix match, including names such as `github-enterprise.list` |
+/// | Anything else | Exact tool name |
+///
+/// Later matching rules in [`CodeModeConfig::exposure_overrides`] take precedence over earlier
+/// rules, tool metadata, and the default exposure.
+///
+/// ```rust
+/// use rmcp_codemode::{Exposure, ExposureRule};
+///
+/// let rule = ExposureRule { pattern: "github.*".into(), exposure: Exposure::ALL };
+/// assert!(rule.matches("github.pr.create", Some(".")));
+/// assert!(rule.matches("github", Some(".")));
+/// assert!(!rule.matches("github-enterprise.list", Some(".")));
+/// ```
 #[derive(Debug, Clone)]
 pub struct ExposureRule {
     /// Exact tool name or prefix glob such as `"github.*"` or `"github.pr.*"`.
@@ -699,7 +900,10 @@ pub struct ExposureRule {
 }
 
 impl ExposureRule {
-    /// Checks whether this rule matches a tool name using the given namespace delimiter.
+    /// Checks a raw MCP tool name using an optional namespace delimiter.
+    ///
+    /// `None` defaults the `prefix.*` form to `.`. This method performs matching only; it does not
+    /// apply exposure precedence or validate the configured exposure.
     #[must_use]
     pub fn matches(&self, tool_name: &str, delimiter: Option<&str>) -> bool {
         if self.pattern == "*" {
@@ -719,7 +923,17 @@ impl ExposureRule {
     }
 }
 
-/// Top-level configuration for [`crate::CodeMode`].
+/// Complete immutable configuration used by [`CodeMode`](crate::CodeMode).
+///
+/// The defaults are root namespace `tools`, dot-delimited groups,
+/// [`Exposure::CODE_MODE_ONLY`], no overrides, [`CatalogScope::Global`], at most 100 inner
+/// `list_tools` pages, and the defaults of [`MetaToolsConfig`], [`SearchConfig`],
+/// [`ExecutionConfig`], and [`RenderConfig`]. Prefer [`CodeModeConfig::builder`] or the more
+/// convenient [`CodeModeBuilder`](crate::CodeModeBuilder) for construction.
+///
+/// Exposure precedence is last matching override, then tool metadata, then `default_exposure`.
+/// Building this value does not validate the namespace or tools. Use explicit catalog validation
+/// to reject invalid roots, collisions, unreachable exposure, or dangling schema references.
 #[derive(Debug, Clone)]
 pub struct CodeModeConfig {
     /// Root JS/TS namespace (default `"tools"`).
@@ -732,9 +946,10 @@ pub struct CodeModeConfig {
     pub exposure_overrides: Vec<ExposureRule>,
     /// Caching scope for the compiled tool catalog (default [`CatalogScope::Global`]).
     pub catalog_scope: CatalogScope,
-    /// Maximum pagination pages followed when collecting tools from `inner.list_tools()`.
+    /// Maximum inner `list_tools` pages followed during one catalog build (default 100).
     ///
-    /// Prevents infinite loops against misbehaving upstream MCP servers. Default is `100`.
+    /// The builder clamps this to at least one. The limit bounds work against misbehaving
+    /// pagination; once it is reached, later cursor pages are not included in that catalog.
     pub max_list_pages: usize,
     /// Meta-tool naming and instructions configuration.
     pub meta_tools: MetaToolsConfig,
@@ -770,7 +985,9 @@ impl CodeModeConfig {
         CodeModeConfigBuilder::default()
     }
 
-    /// Returns the delimiter string if [`NamespaceStrategy::Delimiter`] is configured.
+    /// Returns the delimiter only for a non-empty [`NamespaceStrategy::Delimiter`].
+    ///
+    /// Flat, custom, and empty-delimiter strategies return `None`.
     #[must_use]
     pub fn delimiter(&self) -> Option<&str> {
         match &self.namespace_strategy {
@@ -808,7 +1025,9 @@ impl CodeModeConfigBuilder {
         self
     }
 
-    /// Adds an exposure override for an exact tool name or glob pattern (e.g. `"github.*"`).
+    /// Appends an override for an exact tool name or prefix pattern.
+    ///
+    /// Later appended rules win when several rules match. See [`ExposureRule`] for pattern syntax.
     #[must_use]
     pub fn override_exposure(mut self, pattern: impl Into<String>, exposure: Exposure) -> Self {
         self.inner.exposure_overrides.push(ExposureRule { pattern: pattern.into(), exposure });
@@ -822,7 +1041,7 @@ impl CodeModeConfigBuilder {
         self
     }
 
-    /// Sets the maximum number of `list_tools` pagination pages followed during catalog compilation.
+    /// Sets the maximum inner `list_tools` pages followed per build, clamped to at least one.
     #[must_use]
     pub fn max_list_pages(mut self, max_pages: usize) -> Self {
         self.inner.max_list_pages = max_pages.max(1);

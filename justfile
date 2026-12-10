@@ -13,6 +13,10 @@ check:
     @just clippy
     @echo ">> test"
     @just test
+    @echo ">> doc"
+    @just doc
+    @echo ">> test-docs"
+    @just test-docs
 
 [group('dev')]
 fmt:
@@ -25,6 +29,25 @@ clippy:
 [group('dev')]
 test package="rmcp-codemode":
     @RUST_BACKTRACE=1 cargo test --locked --package {{ package }} --all-features
+
+[group('ci')]
+doc:
+    @RUSTDOCFLAGS="-D warnings" cargo doc --locked --package rmcp-codemode --no-deps --all-features
+    @RUSTDOCFLAGS="-D warnings" cargo doc --locked --package rmcp-codemode --no-deps --no-default-features
+
+[group('ci')]
+doc-docsrs:
+    @RUSTDOCFLAGS="--cfg docsrs -D warnings" cargo +nightly doc --locked --package rmcp-codemode --no-deps --all-features
+
+[group('ci')]
+test-docs:
+    @RUSTDOCFLAGS="-D warnings" cargo test --locked --package rmcp-codemode --doc --no-default-features
+    @RUSTDOCFLAGS="-D warnings" cargo test --locked --package rmcp-codemode --doc --no-default-features --features quickjs
+    @RUSTDOCFLAGS="-D warnings" cargo test --locked --package rmcp-codemode --doc --no-default-features --features search
+    @RUSTDOCFLAGS="-D warnings" cargo test --locked --package rmcp-codemode --doc --no-default-features --features search-zh
+    @RUSTDOCFLAGS="-D warnings" cargo test --locked --package rmcp-codemode --doc --no-default-features --features templates
+    @RUSTDOCFLAGS="-D warnings" cargo test --locked --package rmcp-codemode --doc --no-default-features --features quickjs,search,templates
+    @RUSTDOCFLAGS="-D warnings" cargo test --locked --package rmcp-codemode --doc --all-features
 
 [group('ci')]
 test-features features="":

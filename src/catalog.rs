@@ -1,4 +1,29 @@
-//! Compiled tool catalog, exposure resolution, group inventory, and deterministic validation.
+//! Compiled tool catalogs, exposure resolution, generated bindings, and validation.
+//!
+//! A [`Catalog`] is an immutable snapshot derived from raw rmcp tools and [`CodeModeConfig`].
+//! [`CodeMode`](crate::CodeMode) normally builds and caches it automatically. Use this module
+//! directly for preflight validation, snapshots, standalone declaration generation, or custom
+//! server integration.
+//!
+//! # Compilation pipeline
+//!
+//! 1. Resolve exposure as last matching builder override, tool metadata, then default.
+//! 2. Split and sanitize JavaScript paths and collect searchable groups.
+//! 3. Build direct tools, code-mode bindings, meta-tool declarations, and the search index.
+//! 4. Record invalid roots, unreachable exposure, path collisions, and dangling schema references
+//!    in [`Catalog::validation_errors`].
+//!
+//! Construction returns a catalog even when validation errors exist; serving does not
+//! automatically reject that snapshot. Call [`CodeMode::validate_tools`](crate::CodeMode::validate_tools)
+//! or inspect `validation_errors` when invalid input must be fatal.
+//!
+//! # Feature-dependent search
+//!
+//! With `search`, [`Catalog::build`] accepts a third `Option<Arc<dyn ToolSearcher>>` argument and
+//! the catalog has a `Catalog::searcher` field. `None` builds BM25F from the searchable entries;
+//! a supplied custom backend is stored as-is. Without `search`, `Catalog::build(raw_tools,
+//! config)` has two arguments and no searcher field. The search meta-tool definition is still
+//! compiled internally but is not exposed by the server without the feature.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -17,6 +42,9 @@ use crate::schema::{
 use crate::search::{Bm25fSearcher, IndexedTool, ToolSearcher};
 
 /// A single resolved tool entry inside [`Catalog`].
+///
+/// `tool` retains the original declaration, including internal exposure metadata. Only
+/// [`Catalog::direct_tools`] has that metadata stripped for wire output.
 #[derive(Debug, Clone)]
 pub struct CatalogEntry {
     /// Original tool declaration from the wrapped `ServerHandler`.
@@ -33,7 +61,10 @@ pub struct CatalogEntry {
     pub annotation_badges: Vec<String>,
 }
 
-/// Summary returned by [`crate::CodeMode::validate_tools`].
+/// Summary returned by explicit catalog validation.
+///
+/// `top_level_groups` counts searchable tools only; direct-only and internal-code-only tools do
+/// not contribute to these discovery hints.
 #[derive(Debug, Clone)]
 pub struct ValidationReport {
     /// Total tools discovered from the inner `ServerHandler`.
@@ -48,7 +79,12 @@ pub struct ValidationReport {
     pub top_level_groups: BTreeMap<String, usize>,
 }
 
-/// Immutable compiled tool catalog built lazily from `inner.list_tools()`.
+/// Immutable compiled snapshot of an inner server's tools.
+///
+/// Entries are keyed by original MCP name. Direct tools have internal metadata removed, code-mode
+/// bindings contain only `code_mode = true` tools, and group counts contain only searchable tools.
+/// Validation errors are retained alongside otherwise usable data so callers can choose whether
+/// to reject or inspect the snapshot.
 pub struct Catalog {
     /// All resolved entries by original MCP tool name.
     pub entries: HashMap<String, CatalogEntry>,
@@ -58,7 +94,9 @@ pub struct Catalog {
     pub code_mode_bindings: Vec<ToolBinding>,
     /// Top-level group counts for searchable tools (sorted alphabetically).
     pub top_level_groups: BTreeMap<String, usize>,
-    /// Synthesized `search_tools` meta-tool definition.
+    /// Synthesized discovery meta-tool definition.
+    ///
+    /// Built in every feature combination, but exposed by `CodeMode` only with `search`.
     pub search_meta_tool: Tool,
     /// Synthesized `execute_code` meta-tool definition.
     pub execute_meta_tool: Tool,
@@ -70,7 +108,16 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    /// Compiles a [`Catalog`] from raw `rmcp::model::Tool` definitions and configuration.
+    /// Compiles raw rmcp tool definitions with `config`.
+    ///
+    /// Validation problems are collected in [`Catalog::validation_errors`]; this function does
+    /// not return `Result` or silently repair collisions.
+    ///
+    /// # Feature-dependent signature
+    ///
+    /// With `search`, pass `None` as the third argument for BM25F or `Some(custom)` to store a
+    /// prepared backend unchanged. Without `search`, call `Catalog::build(raw_tools, config)`.
+    /// A custom backend is not rebuilt from `raw_tools` and should be indexed appropriately.
     #[must_use]
     pub fn build(
         raw_tools: Vec<Tool>,
@@ -228,7 +275,11 @@ impl Catalog {
         }
     }
 
-    /// Generates deduplicated TypeScript `.d.ts` declarations for the given MCP tool names.
+    /// Generates declarations for original MCP `mcp_names` present in this snapshot.
+    ///
+    /// Unknown names are ignored. Names are split again using `config`'s namespace strategy;
+    /// structural type definitions are deduplicated by the declaration generator. Pass the same
+    /// configuration used to build the catalog for consistent paths.
     #[must_use]
     pub fn render_dts_for(&self, mcp_names: &[String], config: &CodeModeConfig) -> String {
         let tools: Vec<&Tool> =
@@ -240,7 +291,7 @@ impl Catalog {
         generate_dts(&tools, &opts)
     }
 
-    /// Generates TypeScript `.d.ts` declarations for all `code_mode == true` tools.
+    /// Generates declarations for every `code_mode = true` tool, sorted by original MCP name.
     #[must_use]
     pub fn render_all_dts(&self, config: &CodeModeConfig) -> String {
         let mut names: Vec<String> = self
@@ -253,7 +304,7 @@ impl Catalog {
         self.render_dts_for(&names, config)
     }
 
-    /// Builds a [`ValidationReport`] summarizing the catalog.
+    /// Summarizes direct, searchable, and code-mode exposure in this snapshot.
     #[must_use]
     pub fn report(&self) -> ValidationReport {
         ValidationReport {

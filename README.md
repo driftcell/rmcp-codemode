@@ -2,6 +2,8 @@
 
 Minimal-intrusion **Code Mode** middleware for [`rmcp`](https://crates.io/crates/rmcp) 3.x MCP servers.
 
+**[Read the complete API and usage guide on docs.rs](https://docs.rs/rmcp-codemode)** for feature selection, exposure and caching, search, Chinese segmentation, execution, security, and extension traits.
+
 Instead of flooding an LLM's context window with dozens or hundreds of full JSON Schemas in `tools/list`, wrap your existing `rmcp::ServerHandler` in `CodeMode` to collapse your tool catalog into two progressive-disclosure meta-tools:
 
 - **`search_tools`**: Fielded **BM25F** keyword search, namespace/group glob filtering (`github.*`, `github.pr.*`), and exact tool lookup—returning compact `concise` summaries by default or deduplicated TypeScript `.d.ts` declarations (`detailed`) rendered with **Askama**.
@@ -18,7 +20,7 @@ Add `rmcp-codemode` to your `Cargo.toml`:
 ```toml
 [dependencies]
 rmcp = { version = "3.13", features = ["server", "macros", "transport-io"] }
-rmcp-codemode = "0.1"
+rmcp-codemode = "0.2"
 schemars = "1.2"
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
