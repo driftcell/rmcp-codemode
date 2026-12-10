@@ -9,7 +9,7 @@ use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData as McpError,
-    JsonObject, ListToolsResult, PaginatedRequestParams, Tool,
+    JsonObject, ListToolsResult, PaginatedRequestParams, RequestId, ServerConfig, Tool,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{ServerHandler, ServiceExt, tool, tool_handler, tool_router};
@@ -180,6 +180,14 @@ async fn end_to_end_mcp_client_server_codemode_workflow() {
     });
 
     let client = ().serve(client_io).await.expect("client connect");
+
+    let peer = client.peer().peer_info().expect("server peer info");
+    let instructions = peer.instructions.as_deref().unwrap_or_default();
+    assert!(instructions.contains("Code Mode is enabled"), "{instructions:?}");
+    assert!(instructions.contains("search_tools"), "{instructions:?}");
+    assert!(instructions.contains("execute_code"), "{instructions:?}");
+    assert!(peer.capabilities.tools.is_some());
+    drop(peer);
 
     // 1. list_tools: only `system.health` (direct via meta) + `search_tools` + `execute_code`.
     let listed = client.list_tools(None).await.expect("list_tools");
@@ -400,4 +408,73 @@ async fn follows_list_tools_pagination_and_respects_per_request_scope() {
 
     client.cancel().await.expect("client shutdown");
     let _ = server_task.await;
+}
+
+#[derive(Clone)]
+struct CustomInitServer {
+    called: Arc<AtomicBool>,
+}
+
+impl ServerHandler for CustomInitServer {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::default().with_instructions("Inner server instructions")
+    }
+
+    async fn initialize(
+        &self,
+        request: rmcp::model::InitializeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::InitializeResult, McpError> {
+        self.called.store(true, Ordering::SeqCst);
+        context.peer.set_peer_info(request.clone());
+        self.negotiate_initialize(&request)
+    }
+}
+
+#[tokio::test]
+async fn lifecycle_methods_preserve_inner_behavior_and_add_code_mode_info() {
+    let called = Arc::new(AtomicBool::new(false));
+    let server = CodeMode::builder(CustomInitServer { called: Arc::clone(&called) }).build();
+    let probe = server.clone();
+    let (peer_tx, peer_rx) = tokio::sync::oneshot::channel();
+
+    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+    let server_task = tokio::spawn(async move {
+        let running = server.serve(server_io).await.expect("server serve");
+        peer_tx.send(running.peer().clone()).expect("send server peer");
+        let _ = running.waiting().await;
+    });
+    let client = ().serve(client_io).await.expect("client connect");
+
+    assert!(called.load(Ordering::SeqCst), "inner initialize override was skipped");
+    let peer = client.peer().peer_info().expect("server peer info");
+    let text = peer.instructions.as_deref().unwrap_or_default();
+    assert!(text.contains("Inner server instructions"), "{text:?}");
+    assert!(text.contains("Code Mode is enabled"), "{text:?}");
+    assert!(peer.capabilities.tools.is_some());
+    drop(peer);
+
+    let context = RequestContext::<RoleServer>::new(
+        RequestId::Number(1),
+        peer_rx.await.expect("server peer"),
+    );
+    let discovered = probe.discover(context).await.expect("discover");
+    let text = discovered.instructions.as_deref().unwrap_or_default();
+    assert!(text.contains("Inner server instructions"), "{text:?}");
+    assert!(text.contains("Code Mode is enabled"), "{text:?}");
+    assert!(discovered.capabilities.tools.is_some());
+
+    client.cancel().await.expect("client shutdown");
+    let _ = server_task.await;
+}
+
+#[cfg(not(feature = "search"))]
+#[test]
+fn instructions_omit_search_tool_when_search_feature_is_disabled() {
+    let server =
+        CodeMode::builder(CustomInitServer { called: Arc::new(AtomicBool::new(false)) }).build();
+    let text = server.get_info().instructions.unwrap_or_default();
+
+    assert!(!text.contains("search_tools"), "{text:?}");
+    assert!(text.contains("execute_code"), "{text:?}");
 }

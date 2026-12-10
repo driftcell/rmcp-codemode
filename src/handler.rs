@@ -690,25 +690,58 @@ impl<S: ServerHandler> CodeModeBuilder<S> {
     }
 }
 
-impl<S: ServerHandler> ServerHandler for CodeMode<S> {
-    fn get_info(&self) -> ServerConfig {
-        let mut info = self.inner.get_info();
-        if info.capabilities.tools.is_none() {
-            info.capabilities.tools = Some(Default::default());
-        }
-        if self.config.meta_tools.append_server_instructions {
-            let note = format!(
+impl<S: ServerHandler> CodeMode<S> {
+    fn code_mode_note(&self) -> String {
+        #[cfg(feature = "search")]
+        {
+            format!(
                 "Code Mode is enabled. Use `{search}` to discover tools (supports keyword search and group globs like \"github.pr.*\"; pass format: \"detailed\" for full TypeScript declarations) and `{exec}` to run JavaScript calling `await {ns}.<group>.<tool>(args)` with `return {{ ... }}`.",
                 search = self.config.meta_tools.search_tool_name,
                 exec = self.config.meta_tools.execute_tool_name,
                 ns = self.config.namespace,
-            );
-            info.instructions = Some(match info.instructions {
-                Some(existing) if !existing.trim().is_empty() => format!("{existing}\n\n{note}"),
-                _ => note,
-            });
+            )
         }
+        #[cfg(not(feature = "search"))]
+        {
+            format!(
+                "Code Mode is enabled. Use `{exec}` to run JavaScript calling `await {ns}.<group>.<tool>(args)` with `return {{ ... }}`.",
+                exec = self.config.meta_tools.execute_tool_name,
+                ns = self.config.namespace,
+            )
+        }
+    }
+
+    fn apply_code_mode_instructions(&self, instructions: Option<String>) -> Option<String> {
+        if !self.config.meta_tools.append_server_instructions {
+            return instructions;
+        }
+        let note = self.code_mode_note();
+        Some(match instructions {
+            Some(existing) if !existing.trim().is_empty() => format!("{existing}\n\n{note}"),
+            _ => note,
+        })
+    }
+
+    fn apply_code_mode_info(&self, mut info: ServerConfig) -> ServerConfig {
+        if info.capabilities.tools.is_none() {
+            info.capabilities.tools = Some(Default::default());
+        }
+        info.instructions = self.apply_code_mode_instructions(info.instructions);
         info
+    }
+
+    fn apply_code_mode_discovery(&self, mut result: DiscoverResult) -> DiscoverResult {
+        if result.capabilities.tools.is_none() {
+            result.capabilities.tools = Some(Default::default());
+        }
+        result.instructions = self.apply_code_mode_instructions(result.instructions);
+        result
+    }
+}
+
+impl<S: ServerHandler> ServerHandler for CodeMode<S> {
+    fn get_info(&self) -> ServerConfig {
+        self.apply_code_mode_info(self.inner.get_info())
     }
 
     async fn list_tools(
@@ -783,30 +816,32 @@ impl<S: ServerHandler> ServerHandler for CodeMode<S> {
         self.inner.ping(context)
     }
 
-    fn initialize(
+    async fn initialize(
         &self,
         request: InitializeRequestParams,
         context: RequestContext<RoleServer>,
-    ) -> impl Future<Output = Result<InitializeResult, McpError>> + Send + '_ {
-        self.inner.initialize(request, context)
+    ) -> Result<InitializeResult, McpError> {
+        let info = self.inner.initialize(request, context).await?;
+        Ok(self.apply_code_mode_info(info))
     }
 
     fn negotiate_initialize(
         &self,
         request: &InitializeRequestParams,
     ) -> Result<InitializeResult, McpError> {
-        self.inner.negotiate_initialize(request)
+        Ok(self.apply_code_mode_info(self.inner.negotiate_initialize(request)?))
     }
 
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
         self.inner.supported_protocol_versions()
     }
 
-    fn discover(
+    async fn discover(
         &self,
         context: RequestContext<RoleServer>,
-    ) -> impl Future<Output = Result<DiscoverResult, McpError>> + Send + '_ {
-        self.inner.discover(context)
+    ) -> Result<DiscoverResult, McpError> {
+        let result = self.inner.discover(context).await?;
+        Ok(self.apply_code_mode_discovery(result))
     }
 
     fn complete(
