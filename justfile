@@ -36,6 +36,7 @@ msrv-update:
 
 [group('ci')]
 msrv-check:
+    @just msrv-update
     @cargo +{{ msrv-toolchain }} check --locked --manifest-path ci/msrv/Cargo.toml --all-features
     @cargo +{{ msrv-toolchain }} check --locked --manifest-path ci/msrv/Cargo.toml --no-default-features
 
