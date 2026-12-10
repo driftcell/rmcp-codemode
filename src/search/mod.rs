@@ -2,6 +2,8 @@
 
 pub mod bm25f;
 pub mod tokenizer;
+#[cfg(feature = "search-zh")]
+mod zh;
 
 use rmcp::model::Tool;
 use schemars::JsonSchema;

@@ -14,6 +14,7 @@ categories = ["asynchronous", "development-tools"]
 default = ["quickjs", "search", "templates"]
 quickjs = ["dep:rquickjs"]
 search = ["dep:unicode-normalization"]
+search-zh = ["search", "dep:jieba-rs"]
 templates = ["dep:askama"]
 
 [dependencies]
@@ -27,6 +28,7 @@ thiserror = "2.0"
 rquickjs = { version = "0.15", optional = true, features = ["futures"] }
 askama = { version = "0.16", optional = true }
 unicode-normalization = { version = "0.1", optional = true }
+jieba-rs = { version = "0.12.0", optional = true, default-features = false, features = ["default-dict"] }
 
 [dev-dependencies]
 rmcp = { version = "3.13", features = ["server", "client", "macros", "transport-async-rw", "transport-io"] }
@@ -49,6 +51,11 @@ required-features = ["search"]
 name = "server_handler"
 path = "tests/server_handler.rs"
 required-features = ["quickjs", "search", "templates"]
+
+[[test]]
+name = "search_zh"
+path = "tests/search_zh.rs"
+required-features = ["search-zh"]
 
 [package.metadata.docs.rs]
 all-features = true

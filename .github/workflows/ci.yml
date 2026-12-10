@@ -64,6 +64,7 @@ jobs:
           - features: ""
           - features: quickjs
           - features: search
+          - features: search-zh
           - features: templates
           - features: quickjs,search
           - features: quickjs,templates
