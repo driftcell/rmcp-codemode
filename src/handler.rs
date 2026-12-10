@@ -25,7 +25,7 @@ use rmcp::service::{NotificationContext, RequestContext, RoleServer, Subscriptio
 use serde_json::{Map, Value};
 use tokio::sync::RwLock;
 
-use crate::catalog::{Catalog, ValidationReport};
+use crate::catalog::{Catalog, CatalogEntry, ValidationReport};
 use crate::config::{
     CatalogScope, CodeModeConfig, CodeModeConfigBuilder, ExecutionConfig, Exposure,
     MetaToolsConfig, NamespaceStrategy, RenderConfig, SearchConfig,
@@ -741,6 +741,27 @@ impl<S: ServerHandler> CodeMode<S> {
     }
 }
 
+fn non_direct_tool_message(config: &CodeModeConfig, entry: &CatalogEntry) -> String {
+    let name = &entry.tool.name;
+    let discoverable = cfg!(feature = "search") && entry.exposure.search;
+
+    match (discoverable, entry.exposure.code_mode) {
+        (true, true) => format!(
+            "Tool '{name}' is not directly exposed in `tools/list`. Discover its TypeScript signature with '{}' and invoke it via `await {}(args)` inside '{}'.",
+            config.meta_tools.search_tool_name, entry.js_path, config.meta_tools.execute_tool_name,
+        ),
+        (true, false) => format!(
+            "Tool '{name}' is not directly exposed in `tools/list`. Discover its TypeScript signature with '{}'.",
+            config.meta_tools.search_tool_name,
+        ),
+        (false, true) => format!(
+            "Tool '{name}' is not directly exposed in `tools/list`. Invoke it via `await {}(args)` inside '{}'.",
+            entry.js_path, config.meta_tools.execute_tool_name,
+        ),
+        (false, false) => format!("Tool '{name}' is not available."),
+    }
+}
+
 impl<S: ServerHandler> ServerHandler for CodeMode<S> {
     fn get_info(&self) -> ServerConfig {
         self.apply_code_mode_info(self.inner.get_info())
@@ -780,12 +801,7 @@ impl<S: ServerHandler> ServerHandler for CodeMode<S> {
             if !entry.exposure.direct {
                 // Return a tool-level error (`is_error: Some(true)`) instead of a JSON-RPC
                 // protocol error so MCP clients surface the self-correction hint to the LLM.
-                let msg = format!(
-                    "Tool '{name}' is not directly exposed in `tools/list`. Discover its TypeScript signature with '{}' and invoke it via `await {}(args)` inside '{}'.",
-                    self.config.meta_tools.search_tool_name,
-                    entry.js_path,
-                    self.config.meta_tools.execute_tool_name,
-                );
+                let msg = non_direct_tool_message(&self.config, entry);
                 return Ok(CallToolResult::error(vec![ContentBlock::text(msg)]).into());
             }
             return self.inner.call_tool(request, context).await;
@@ -1043,5 +1059,67 @@ impl<S: ServerHandler> ServerHandler for CodeMode<S> {
         context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<ReadResourceDirectoryResult, McpError>> + Send + '_ {
         self.inner.read_resource_directory(request, context)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rmcp::model::JsonObject;
+
+    use super::*;
+
+    fn entry(exposure: Exposure) -> CatalogEntry {
+        CatalogEntry {
+            tool: Tool::new("system.secret", "Internal operation", Arc::new(JsonObject::new())),
+            exposure,
+            path_segments: vec!["tools".into(), "system".into(), "secret".into()],
+            js_path: "tools.system.secret".into(),
+            group_segments: vec!["system".into()],
+            annotation_badges: Vec::new(),
+        }
+    }
+
+    #[cfg(feature = "search")]
+    #[test]
+    fn searchable_code_mode_message_mentions_both_meta_tools() {
+        let msg =
+            non_direct_tool_message(&CodeModeConfig::default(), &entry(Exposure::CODE_MODE_ONLY));
+
+        assert!(msg.contains("search_tools"));
+        assert!(msg.contains("await tools.system.secret(args)"));
+        assert!(msg.contains("execute_code"));
+    }
+
+    #[test]
+    fn internal_code_mode_message_does_not_recommend_search() {
+        let msg = non_direct_tool_message(
+            &CodeModeConfig::default(),
+            &entry(Exposure::INTERNAL_CODE_ONLY),
+        );
+
+        assert!(!msg.contains("search_tools"));
+        assert!(msg.contains("await tools.system.secret(args)"));
+        assert!(msg.contains("execute_code"));
+    }
+
+    #[test]
+    fn hidden_message_does_not_expose_execution_path_or_meta_tools() {
+        let msg = non_direct_tool_message(&CodeModeConfig::default(), &entry(Exposure::HIDDEN));
+
+        assert_eq!(msg, "Tool 'system.secret' is not available.");
+        assert!(!msg.contains("tools.system.secret"));
+        assert!(!msg.contains("search_tools"));
+        assert!(!msg.contains("execute_code"));
+    }
+
+    #[cfg(not(feature = "search"))]
+    #[test]
+    fn code_mode_message_omits_search_without_the_feature() {
+        let msg =
+            non_direct_tool_message(&CodeModeConfig::default(), &entry(Exposure::CODE_MODE_ONLY));
+
+        assert!(!msg.contains("search_tools"));
+        assert!(msg.contains("await tools.system.secret(args)"));
+        assert!(msg.contains("execute_code"));
     }
 }
