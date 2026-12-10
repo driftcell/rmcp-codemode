@@ -9,14 +9,15 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use rquickjs::atom::PredefinedAtom;
 use rquickjs::context::intrinsic::{
     Date, Eval, Json, MapSet, Promise as PromiseIntrinsic, Proxy, RegExp, RegExpCompiler,
     TypedArrays,
 };
 use rquickjs::function::Async;
 use rquickjs::{
-    AsyncContext, AsyncRuntime, CatchResultExt, CaughtError, Ctx, Function, Promise,
-    Value as JsValue,
+    AsyncContext, AsyncRuntime, CatchResultExt, CaughtError, Coerced, Ctx, Exception, Function,
+    Promise, Value as JsValue,
 };
 use serde_json::{Map, Value};
 use tokio::runtime::Handle;
@@ -32,6 +33,14 @@ use crate::runtime::{
 
 type SafeIntrinsics =
     (Date, Eval, RegExpCompiler, RegExp, Json, Proxy, MapSet, TypedArrays, PromiseIntrinsic);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaughtPhase {
+    Compile,
+    Runtime,
+}
+
+const TOOL_ERROR_ID_PROP: &str = "__codemode_tool_error_id";
 
 /// Sandboxed JavaScript executor backed by `rquickjs` (`quickjs-ng`).
 ///
@@ -88,8 +97,8 @@ impl CodeExecutor for QuickJsExecutor {
             let tool_calls = Arc::new(AtomicUsize::new(0));
             let interrupt_reason: Arc<Mutex<Option<ExecutionErrorKind>>> =
                 Arc::new(Mutex::new(None));
-            let last_tool_error: Arc<Mutex<Option<(ExecutionErrorKind, String)>>> =
-                Arc::new(Mutex::new(None));
+            let tool_errors: Arc<Mutex<HashMap<u64, ExecutionErrorKind>>> =
+                Arc::new(Mutex::new(HashMap::new()));
 
             // Child token cancelled on either external cancellation OR outer timeout, so any
             // in-flight inner tool call and the QuickJS interrupt handler abort promptly without
@@ -99,7 +108,7 @@ impl CodeExecutor for QuickJsExecutor {
             let console_clone = console.clone();
             let tool_calls_clone = Arc::clone(&tool_calls);
             let interrupt_clone = Arc::clone(&interrupt_reason);
-            let last_err_clone = Arc::clone(&last_tool_error);
+            let tool_errors_clone = Arc::clone(&tool_errors);
             let config_clone = config.clone();
             let run_cancel_clone = run_cancel.clone();
 
@@ -127,7 +136,7 @@ impl CodeExecutor for QuickJsExecutor {
                     console_clone,
                     tool_calls_clone,
                     interrupt_clone,
-                    last_err_clone,
+                    tool_errors_clone,
                 ))
             });
 
@@ -207,7 +216,7 @@ async fn run_in_quickjs(
     console: ConsoleCollector,
     tool_calls: Arc<AtomicUsize>,
     interrupt_reason: Arc<Mutex<Option<ExecutionErrorKind>>>,
-    last_tool_error: Arc<Mutex<Option<(ExecutionErrorKind, String)>>>,
+    tool_errors: Arc<Mutex<HashMap<u64, ExecutionErrorKind>>>,
 ) -> Result<Value, ExecuteError> {
     let runtime = AsyncRuntime::new().map_err(|e| ExecuteError {
         kind: ExecutionErrorKind::Internal,
@@ -219,6 +228,7 @@ async fn run_in_quickjs(
     runtime.set_max_stack_size(config.max_stack_size).await;
 
     let steps = Arc::new(AtomicU64::new(0));
+    let tool_error_seq = Arc::new(AtomicU64::new(1));
     let max_steps = config.max_steps;
     let reason_for_cb = Arc::clone(&interrupt_reason);
     let cancel_for_cb = cancel.clone();
@@ -267,113 +277,120 @@ async fn run_in_quickjs(
         bindings.iter().map(|b| (b.mcp_name.clone(), b.path_segments.clone())).collect();
     let specs_json = serde_json::to_string(&binding_specs).unwrap_or_else(|_| "[]".to_string());
 
-    let result =
-        context
-            .async_with(async |ctx| -> Result<Value, ExecuteError> {
-                // 1. Build hidden console emitter function.
-                let console_for_fn = console.clone();
-                let log_fn = Function::new(ctx.clone(), move |level_str: String, msg: String| {
-                    let level = match level_str.as_str() {
-                        "info" => ConsoleLevel::Info,
-                        "warn" => ConsoleLevel::Warn,
-                        "error" => ConsoleLevel::Error,
-                        "debug" => ConsoleLevel::Debug,
-                        _ => ConsoleLevel::Log,
-                    };
-                    console_for_fn.push(level, msg);
-                })
-                .map_err(|e| internal_err("failed to bind console emitter", e))?;
+    let result = context
+        .async_with(async |ctx| -> Result<Value, ExecuteError> {
+            // 1. Build hidden console emitter function.
+            let console_for_fn = console.clone();
+            let log_fn = Function::new(ctx.clone(), move |level_str: String, msg: String| {
+                let level = match level_str.as_str() {
+                    "info" => ConsoleLevel::Info,
+                    "warn" => ConsoleLevel::Warn,
+                    "error" => ConsoleLevel::Error,
+                    "debug" => ConsoleLevel::Debug,
+                    _ => ConsoleLevel::Log,
+                };
+                console_for_fn.push(level, msg);
+            })
+            .map_err(|e| internal_err("failed to bind console emitter", e))?;
 
-                // 2. Build hidden async MCP tool invoker function.
-                let invoker_for_fn = Arc::clone(&invoker);
-                let handle_for_fn = outer_handle.clone();
-                let map_for_fn = Arc::clone(&binding_map);
-                let calls_for_fn = Arc::clone(&tool_calls);
-                let err_for_fn = Arc::clone(&last_tool_error);
-                let cfg_for_fn = config.clone();
-                let cancel_for_fn = cancel.clone();
+            // 2. Build hidden async MCP tool invoker function.
+            let invoker_for_fn = Arc::clone(&invoker);
+            let handle_for_fn = outer_handle.clone();
+            let map_for_fn = Arc::clone(&binding_map);
+            let calls_for_fn = Arc::clone(&tool_calls);
+            let tool_errors_for_fn = Arc::clone(&tool_errors);
+            let tool_error_seq_for_fn = Arc::clone(&tool_error_seq);
+            let cfg_for_fn = config.clone();
+            let cancel_for_fn = cancel.clone();
 
-                let invoke_fn = Function::new(
-                    ctx.clone(),
-                    Async(move |mcp_name: String, args_json: String| {
-                        let invoker = Arc::clone(&invoker_for_fn);
-                        let handle = handle_for_fn.clone();
-                        let bindings = Arc::clone(&map_for_fn);
-                        let calls = Arc::clone(&calls_for_fn);
-                        let last_err = Arc::clone(&err_for_fn);
-                        let cfg = cfg_for_fn.clone();
-                        let cancel_tok = cancel_for_fn.clone();
+            let invoke_fn = Function::new(
+                ctx.clone(),
+                Async(move |mcp_name: String, args_json: String| {
+                    let invoker = Arc::clone(&invoker_for_fn);
+                    let handle = handle_for_fn.clone();
+                    let bindings = Arc::clone(&map_for_fn);
+                    let calls = Arc::clone(&calls_for_fn);
+                    let tool_errors = Arc::clone(&tool_errors_for_fn);
+                    let tool_error_seq = Arc::clone(&tool_error_seq_for_fn);
+                    let cfg = cfg_for_fn.clone();
+                    let cancel_tok = cancel_for_fn.clone();
 
-                        async move {
-                            let resp = invoke_tool_checked(
-                                &mcp_name,
-                                &args_json,
-                                &bindings,
-                                &invoker,
-                                &handle,
-                                &calls,
-                                &cfg,
-                                deadline,
-                                &cancel_tok,
-                            )
-                            .await;
+                    async move {
+                        let resp = invoke_tool_checked(
+                            &mcp_name,
+                            &args_json,
+                            &bindings,
+                            &invoker,
+                            &handle,
+                            &calls,
+                            &cfg,
+                            deadline,
+                            &cancel_tok,
+                        )
+                        .await;
 
-                            match resp {
-                                Ok(val) => {
-                                    serde_json::json!({ "ok": true, "value": val }).to_string()
+                        match resp {
+                            Ok(val) => serde_json::json!({ "ok": true, "value": val }).to_string(),
+                            Err((kind, message)) => {
+                                let id = tool_error_seq.fetch_add(1, Ordering::Relaxed);
+                                if let Ok(mut guard) = tool_errors.lock() {
+                                    guard.insert(id, kind);
                                 }
-                                Err((kind, message)) => {
-                                    if let Ok(mut guard) = last_err.lock() {
-                                        *guard = Some((kind, message.clone()));
-                                    }
-                                    serde_json::json!({
-                                        "ok": false,
-                                        "kind": kind.to_string(),
-                                        "message": message,
-                                    })
-                                    .to_string()
-                                }
+                                serde_json::json!({
+                                    "ok": false,
+                                    "kind": kind.to_string(),
+                                    "message": message,
+                                    "tool_error_id": id.to_string(),
+                                })
+                                .to_string()
                             }
                         }
-                    }),
-                )
-                .map_err(|e| internal_err("failed to bind tool invoker", e))?;
+                    }
+                }),
+            )
+            .map_err(|e| internal_err("failed to bind tool invoker", e))?;
 
-                // 3. Bootstrap `globalThis.console` and frozen `globalThis.<namespace>.*` inside a
-                //    private closure; returns a private `serializeResult` helper without exposing any
-                //    host hooks on `globalThis`.
-                let bootstrap_fn: Function = ctx.eval(BOOTSTRAP_JS).catch(&ctx).map_err(|e| {
-                    map_caught_error(e, &interrupt_reason, &last_tool_error, &config)
+            // 3. Bootstrap `globalThis.console` and frozen `globalThis.<namespace>.*` inside a
+            //    private closure; returns a private `serializeResult` helper without exposing any
+            //    host hooks on `globalThis`.
+            let bootstrap_fn: Function = ctx.eval(BOOTSTRAP_JS).catch(&ctx).map_err(|e| {
+                map_caught_error(e, CaughtPhase::Runtime, &interrupt_reason, &tool_errors, &config)
+            })?;
+
+            let serialize_fn: Function =
+                bootstrap_fn.call((log_fn, invoke_fn, specs_json)).catch(&ctx).map_err(|e| {
+                    map_caught_error(
+                        e,
+                        CaughtPhase::Runtime,
+                        &interrupt_reason,
+                        &tool_errors,
+                        &config,
+                    )
                 })?;
 
-                let serialize_fn: Function =
-                    bootstrap_fn.call((log_fn, invoke_fn, specs_json)).catch(&ctx).map_err(
-                        |e| map_caught_error(e, &interrupt_reason, &last_tool_error, &config),
-                    )?;
+            // 4. Wrap and evaluate user code in an async IIFE on line 1 so stack trace line
+            //    numbers align directly with the user's source.
+            let wrapped = format!("(async () => {{ {code}\n}})()");
 
-                // 4. Wrap and evaluate user code in an async IIFE on line 1 so stack trace line
-                //    numbers align directly with the user's source.
-                let wrapped = format!("(async () => {{ {code}\n}})()");
+            let promise: Promise = ctx.eval(wrapped.as_bytes()).catch(&ctx).map_err(|e| {
+                map_caught_error(e, CaughtPhase::Compile, &interrupt_reason, &tool_errors, &config)
+            })?;
 
-                let promise: Promise = ctx.eval(wrapped.as_bytes()).catch(&ctx).map_err(|e| {
-                    map_caught_error(e, &interrupt_reason, &last_tool_error, &config)
-                })?;
+            let js_val: JsValue = promise.into_future().await.catch(&ctx).map_err(|e| {
+                map_caught_error(e, CaughtPhase::Runtime, &interrupt_reason, &tool_errors, &config)
+            })?;
 
-                let js_val: JsValue = promise.into_future().await.catch(&ctx).map_err(|e| {
-                    map_caught_error(e, &interrupt_reason, &last_tool_error, &config)
-                })?;
+            let json_str: String = serialize_fn.call((js_val,)).catch(&ctx).map_err(|e| {
+                map_caught_error(e, CaughtPhase::Runtime, &interrupt_reason, &tool_errors, &config)
+            })?;
 
-                let json_str: String = serialize_fn.call((js_val,)).catch(&ctx).map_err(|e| {
-                    map_caught_error(e, &interrupt_reason, &last_tool_error, &config)
-                })?;
-
-                serde_json::from_str::<Value>(&json_str).map_err(|e| ExecuteError {
-                    kind: ExecutionErrorKind::RuntimeError,
-                    message: format!("failed to serialize script return value as JSON: {e}"),
-                    stack: None,
-                })
+            serde_json::from_str::<Value>(&json_str).map_err(|e| ExecuteError {
+                kind: ExecutionErrorKind::RuntimeError,
+                message: format!("failed to serialize script return value as JSON: {e}"),
+                stack: None,
             })
-            .await;
+        })
+        .await;
 
     // Drain any remaining runtime microtasks cleanly before drop.
     let _ = runtime.idle().await;
@@ -523,10 +540,33 @@ async fn invoke_tool_checked(
     call_result.map_err(|e| (e.kind, e.message))
 }
 
+fn exception_name(exc: &Exception<'_>) -> Option<String> {
+    exc.as_object()
+        .get::<_, Option<Coerced<String>>>(PredefinedAtom::Name)
+        .ok()
+        .flatten()
+        .map(|name| name.0)
+}
+
+fn matched_tool_error_kind(
+    exc: &Exception<'_>,
+    tool_errors: &Mutex<HashMap<u64, ExecutionErrorKind>>,
+) -> Option<ExecutionErrorKind> {
+    let marker = exc.as_object().get::<_, Option<String>>(TOOL_ERROR_ID_PROP).ok().flatten()?;
+    let id = marker.parse::<u64>().ok()?;
+    tool_errors.lock().ok()?.get(&id).copied()
+}
+
+fn is_oom_exception(exc: &Exception<'_>, message: &str) -> bool {
+    exception_name(exc).as_deref() == Some("InternalError")
+        && message.eq_ignore_ascii_case("out of memory")
+}
+
 fn map_caught_error(
     caught: CaughtError<'_>,
+    phase: CaughtPhase,
     interrupt_reason: &Mutex<Option<ExecutionErrorKind>>,
-    last_tool_error: &Mutex<Option<(ExecutionErrorKind, String)>>,
+    tool_errors: &Mutex<HashMap<u64, ExecutionErrorKind>>,
     config: &ExecutionConfig,
 ) -> ExecuteError {
     if let Ok(guard) = interrupt_reason.lock()
@@ -550,22 +590,14 @@ fn map_caught_error(
             let msg = exc.message().unwrap_or_else(|| exc.to_string());
             let stack = exc.stack().filter(|s| !s.trim().is_empty());
 
-            // Check if this uncaught JS error originated from a structured tool/policy error.
-            if let Ok(guard) = last_tool_error.lock()
-                && let Some((kind, last_msg)) = guard.as_ref()
-                && msg.contains(last_msg.as_str())
-            {
-                return ExecuteError { kind: *kind, message: msg, stack };
+            if let Some(kind) = matched_tool_error_kind(&exc, tool_errors) {
+                return ExecuteError { kind, message: msg, stack };
             }
 
-            let lower = msg.to_ascii_lowercase();
-            let kind = if lower.contains("out of memory") {
+            let kind = if is_oom_exception(&exc, &msg) {
                 ExecutionErrorKind::MemoryLimit
-            } else if lower.contains("interrupted") {
-                ExecutionErrorKind::Timeout
-            } else if lower.contains("syntaxerror")
-                || lower.contains("unexpected token")
-                || lower.contains("expecting")
+            } else if phase == CaughtPhase::Compile
+                && exception_name(&exc).as_deref() == Some("SyntaxError")
             {
                 ExecutionErrorKind::SyntaxError
             } else {
@@ -575,7 +607,9 @@ fn map_caught_error(
             ExecuteError { kind, message: msg, stack }
         }
         CaughtError::Value(val) => {
-            if val.is_null() {
+            // Before user code runs, a null exception can only be QuickJS's emergency
+            // allocation-failure fallback. At runtime it is indistinguishable from `throw null`.
+            if phase == CaughtPhase::Compile && val.is_null() {
                 ExecuteError {
                     kind: ExecutionErrorKind::MemoryLimit,
                     message: format!(
@@ -593,16 +627,12 @@ fn map_caught_error(
             }
         }
         CaughtError::Error(err) => {
-            let msg = err.to_string();
-            let lower = msg.to_ascii_lowercase();
-            let kind = if lower.contains("out of memory") {
+            let kind = if matches!(&err, rquickjs::Error::Allocation) {
                 ExecutionErrorKind::MemoryLimit
-            } else if lower.contains("interrupted") {
-                ExecutionErrorKind::Timeout
             } else {
-                ExecutionErrorKind::RuntimeError
+                ExecutionErrorKind::Internal
             };
-            ExecuteError { kind, message: msg, stack: None }
+            ExecuteError { kind, message: err.to_string(), stack: None }
         }
     }
 }
@@ -748,6 +778,7 @@ const BOOTSTRAP_JS: &str = r#"
       if (!parsed.ok) {
         const err = new Error(parsed.message || "Tool call failed");
         err.kind = parsed.kind || "tool_error";
+        err.__codemode_tool_error_id = parsed.tool_error_id;
         throw err;
       }
       return parsed.value;

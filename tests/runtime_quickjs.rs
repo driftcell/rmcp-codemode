@@ -180,6 +180,123 @@ async fn preserves_javascript_contextual_keywords_during_typescript_preprocessin
 }
 
 #[tokio::test]
+async fn classifies_native_compile_syntax_error_from_exception_name() {
+    let out = QuickJsExecutor::new()
+        .execute(
+            "const = 1;",
+            &default_bindings(),
+            Arc::new(MockInvoker),
+            &ExecutionConfig::default(),
+            CancellationToken::new(),
+        )
+        .await;
+
+    assert!(!out.ok);
+    let err = out.error.expect("error");
+    assert_eq!(err.kind, ExecutionErrorKind::SyntaxError);
+    assert!(err.message.contains("variable name expected"), "{err:?}");
+}
+
+#[tokio::test]
+async fn runtime_messages_and_thrown_null_do_not_spoof_engine_error_kinds() {
+    let exec = QuickJsExecutor::new();
+
+    for message in
+        ["unexpected token", "SyntaxError: fake", "expecting '}'", "interrupted", "out of memory"]
+    {
+        let code = format!("throw new Error({message:?});");
+        let out = exec
+            .execute(
+                &code,
+                &default_bindings(),
+                Arc::new(MockInvoker),
+                &ExecutionConfig::default(),
+                CancellationToken::new(),
+            )
+            .await;
+
+        assert!(!out.ok);
+        assert_eq!(
+            out.error.as_ref().map(|e| e.kind),
+            Some(ExecutionErrorKind::RuntimeError),
+            "message {message:?} was misclassified: {:?}",
+            out.error
+        );
+    }
+
+    let out = exec
+        .execute(
+            "throw null;",
+            &default_bindings(),
+            Arc::new(MockInvoker),
+            &ExecutionConfig::default(),
+            CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(out.error.as_ref().map(|e| e.kind), Some(ExecutionErrorKind::RuntimeError));
+}
+
+#[tokio::test]
+async fn preserves_real_tool_error_kind() {
+    let out = QuickJsExecutor::new()
+        .execute(
+            "await tools.ops.fail();",
+            &default_bindings(),
+            Arc::new(MockInvoker),
+            &ExecutionConfig::default(),
+            CancellationToken::new(),
+        )
+        .await;
+
+    assert!(!out.ok);
+    assert_eq!(out.error.as_ref().map(|e| e.kind), Some(ExecutionErrorKind::ToolError));
+    assert!(out.error.unwrap().message.contains("upstream boom"));
+}
+
+#[tokio::test]
+async fn does_not_match_runtime_errors_to_tool_errors_by_message() {
+    let out = QuickJsExecutor::new()
+        .execute(
+            r#"
+            try { await tools.ops.fail(); } catch (_) {}
+            throw new Error("upstream boom");
+            "#,
+            &default_bindings(),
+            Arc::new(MockInvoker),
+            &ExecutionConfig::default(),
+            CancellationToken::new(),
+        )
+        .await;
+
+    assert!(!out.ok);
+    assert_eq!(
+        out.error.as_ref().map(|e| e.kind),
+        Some(ExecutionErrorKind::RuntimeError),
+        "actual error: {:?}",
+        out.error
+    );
+}
+
+#[tokio::test]
+async fn rethrown_caught_tool_error_keeps_tool_error_kind() {
+    let out = QuickJsExecutor::new()
+        .execute(
+            r#"
+            let caught;
+            try { await tools.ops.fail(); } catch (e) { caught = e; }
+            throw caught;
+            "#,
+            &default_bindings(),
+            Arc::new(MockInvoker),
+            &ExecutionConfig::default(),
+            CancellationToken::new(),
+        )
+        .await;
+
+    assert_eq!(out.error.as_ref().map(|e| e.kind), Some(ExecutionErrorKind::ToolError));
+}
+
+#[tokio::test]
 async fn enforces_max_steps_and_preserves_prior_logs() {
     let exec = QuickJsExecutor::new();
     let cfg = ExecutionConfig::builder().timeout(Duration::from_secs(5)).max_steps(200).build();
@@ -244,7 +361,7 @@ async fn enforces_memory_limit_and_tool_call_limit() {
     let mem_cfg = ExecutionConfig::builder().memory_limit(2 * 1024 * 1024).build();
     let out = exec
         .execute(
-            r#"const big = []; for (let i = 0; i < 500000; i++) big.push("x".repeat(100)); return big.length;"#,
+            r#"const buf = new Uint8Array(16 * 1024 * 1024); return buf.length;"#,
             &default_bindings(),
             Arc::new(MockInvoker),
             &mem_cfg,
