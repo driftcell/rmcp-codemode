@@ -102,6 +102,8 @@ pub enum ValidationError {
 pub enum ExecutionErrorKind {
     /// Execution exceeded the configured wall-clock timeout.
     Timeout,
+    /// Execution was cancelled by the MCP client's `CancellationToken`.
+    Cancelled,
     /// Execution exceeded the configured QuickJS interrupt step budget.
     StepLimit,
     /// Execution exceeded the configured QuickJS heap memory limit.
@@ -124,6 +126,7 @@ impl fmt::Display for ExecutionErrorKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let s = match self {
             Self::Timeout => "timeout",
+            Self::Cancelled => "cancelled",
             Self::StepLimit => "step_limit",
             Self::MemoryLimit => "memory_limit",
             Self::ToolCallLimit => "tool_call_limit",

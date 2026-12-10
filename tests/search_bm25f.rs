@@ -75,7 +75,7 @@ fn sample_searcher() -> Bm25fSearcher {
 }
 
 #[test]
-fn tokenizer_splits_identifiers_removes_stop_words_and_keeps_action_verbs() {
+fn tokenizer_splits_identifiers_removes_stop_words_and_preserves_tech_terms() {
     let tok = Tokenizer::new(rmcp_codemode::DEFAULT_STOP_WORDS.iter().copied());
     let tokens = tok.tokenize("createPullRequest for the github.pr_list of issues");
     assert!(tokens.contains(&"create".to_string()));
@@ -87,6 +87,16 @@ fn tokenizer_splits_identifiers_removes_stop_words_and_keeps_action_verbs() {
     assert!(!tokens.contains(&"for".to_string()));
     assert!(!tokens.contains(&"the".to_string()));
     assert!(!tokens.contains(&"of".to_string()));
+
+    // Technical terms ending in `s` must NOT be mangled by singularization.
+    let tech = tok.tokenize("postgres kubernetes redis status address aws dns https");
+    for expected in ["postgres", "kubernetes", "redis", "status", "address", "aws", "dns", "https"]
+    {
+        assert!(
+            tech.contains(&expected.to_string()),
+            "expected technical token '{expected}' to be preserved, got: {tech:?}"
+        );
+    }
 }
 
 #[test]

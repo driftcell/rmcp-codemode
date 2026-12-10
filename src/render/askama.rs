@@ -4,7 +4,9 @@ use askama::Template;
 
 use crate::config::RenderConfig;
 use crate::error::CodeModeError;
-use crate::render::{ConciseToolView, OutputRenderer, SearchConciseView, SearchDetailedView};
+use crate::render::{
+    ConciseToolView, OutputRenderer, SearchConciseView, SearchDetailedView, format_result_json,
+};
 use crate::runtime::{ConsoleEntry, ExecuteOutput};
 
 #[derive(Template)]
@@ -82,11 +84,7 @@ impl OutputRenderer for AskamaRenderer {
         execute_tool_name: &str,
         config: &RenderConfig,
     ) -> Result<String, CodeModeError> {
-        let result_json = if config.pretty_json_result {
-            serde_json::to_string_pretty(&output.result).unwrap_or_else(|_| "null".to_string())
-        } else {
-            serde_json::to_string(&output.result).unwrap_or_else(|_| "null".to_string())
-        };
+        let result_json = format_result_json(&output.result, config);
 
         let (error_kind, error_message, error_stack) = match &output.error {
             Some(err) => (err.kind.to_string(), err.message.as_str(), err.stack.as_deref()),

@@ -1,5 +1,6 @@
 //! Embedded `rquickjs` sandbox executor with async MCP tool bridge, timeout,
-//! step budget, memory/stack limits, policy guards, and `console.*` capture.
+//! step budget, memory/stack limits, cooperative cancellation, policy guards,
+//! TypeScript syntax stripping, and `console.*` capture.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -8,6 +9,10 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use rquickjs::context::intrinsic::{
+    Date, Eval, Json, MapSet, Promise as PromiseIntrinsic, Proxy, RegExp, RegExpCompiler,
+    TypedArrays,
+};
 use rquickjs::function::Async;
 use rquickjs::{
     AsyncContext, AsyncRuntime, CatchResultExt, CaughtError, Ctx, Function, Promise,
@@ -15,19 +20,24 @@ use rquickjs::{
 };
 use serde_json::{Map, Value};
 use tokio::runtime::Handle;
+use tokio_util::sync::CancellationToken;
 
 use crate::config::ExecutionConfig;
 use crate::error::ExecutionErrorKind;
 use crate::runtime::console::ConsoleCollector;
+use crate::runtime::preprocess::preprocess_code;
 use crate::runtime::{
     CodeExecutor, ConsoleLevel, ExecuteError, ExecuteOutput, ToolBinding, ToolInvoker,
 };
 
+type SafeIntrinsics =
+    (Date, Eval, RegExpCompiler, RegExp, Json, Proxy, MapSet, TypedArrays, PromiseIntrinsic);
+
 /// Sandboxed JavaScript executor backed by `rquickjs` (`quickjs-ng`).
 ///
 /// Each execution runs inside an isolated `tokio::task::spawn_blocking` thread with a fresh
-/// `AsyncRuntime` and `AsyncContext` so synchronous JS infinite loops cannot starve Tokio
-/// worker threads and no state leaks across invocations.
+/// `AsyncRuntime` and restricted `AsyncContext` so synchronous JS infinite loops cannot starve
+/// Tokio worker threads and no state leaks across invocations.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct QuickJsExecutor;
 
@@ -46,13 +56,32 @@ impl CodeExecutor for QuickJsExecutor {
         bindings: &'a [ToolBinding],
         invoker: Arc<dyn ToolInvoker>,
         config: &'a ExecutionConfig,
+        cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = ExecuteOutput> + Send + 'a>> {
-        let code = code.to_string();
+        let processed_code = preprocess_code(code, config.strip_typescript);
         let bindings = bindings.to_vec();
         let config = config.clone();
 
         Box::pin(async move {
             let started = Instant::now();
+            let deadline = started + config.timeout;
+
+            if cancel.is_cancelled() {
+                return ExecuteOutput {
+                    ok: false,
+                    result: Value::Null,
+                    error: Some(ExecuteError {
+                        kind: ExecutionErrorKind::Cancelled,
+                        message: "execution cancelled before start".to_string(),
+                        stack: None,
+                    }),
+                    logs: Vec::new(),
+                    logs_truncated: false,
+                    duration_ms: 0,
+                    tool_calls: 0,
+                };
+            }
+
             let outer_handle = Handle::current();
             let console =
                 ConsoleCollector::new(config.max_console_entries, config.max_console_bytes);
@@ -62,11 +91,17 @@ impl CodeExecutor for QuickJsExecutor {
             let last_tool_error: Arc<Mutex<Option<(ExecutionErrorKind, String)>>> =
                 Arc::new(Mutex::new(None));
 
+            // Child token cancelled on either external cancellation OR outer timeout, so any
+            // in-flight inner tool call and the QuickJS interrupt handler abort promptly without
+            // leaking `spawn_blocking` threads.
+            let run_cancel = cancel.child_token();
+
             let console_clone = console.clone();
             let tool_calls_clone = Arc::clone(&tool_calls);
             let interrupt_clone = Arc::clone(&interrupt_reason);
             let last_err_clone = Arc::clone(&last_tool_error);
             let config_clone = config.clone();
+            let run_cancel_clone = run_cancel.clone();
 
             let blocking_fut = tokio::task::spawn_blocking(move || {
                 let local_rt =
@@ -82,11 +117,13 @@ impl CodeExecutor for QuickJsExecutor {
                     };
 
                 local_rt.block_on(run_in_quickjs(
-                    code,
+                    processed_code,
                     bindings,
                     invoker,
                     outer_handle,
                     config_clone,
+                    deadline,
+                    run_cancel_clone,
                     console_clone,
                     tool_calls_clone,
                     interrupt_clone,
@@ -94,19 +131,37 @@ impl CodeExecutor for QuickJsExecutor {
                 ))
             });
 
-            // Outer wall-clock timeout guarantees cancellation even if JS is awaiting slow tool I/O.
-            let outcome = match tokio::time::timeout(config.timeout, blocking_fut).await {
-                Ok(Ok(res)) => res,
-                Ok(Err(join_err)) => Err(ExecuteError {
-                    kind: ExecutionErrorKind::Internal,
-                    message: format!("sandbox task panicked or was cancelled: {join_err}"),
-                    stack: None,
-                }),
-                Err(_) => Err(ExecuteError {
-                    kind: ExecutionErrorKind::Timeout,
-                    message: format!("execution timed out after {}ms", config.timeout.as_millis()),
-                    stack: None,
-                }),
+            // Race blocking execution against wall-clock timeout and caller cancellation.
+            let outcome = tokio::select! {
+                res = tokio::time::timeout(config.timeout, blocking_fut) => {
+                    match res {
+                        Ok(Ok(inner)) => inner,
+                        Ok(Err(join_err)) => Err(ExecuteError {
+                            kind: ExecutionErrorKind::Internal,
+                            message: format!("sandbox task panicked or was cancelled: {join_err}"),
+                            stack: None,
+                        }),
+                        Err(_) => {
+                            run_cancel.cancel();
+                            Err(ExecuteError {
+                                kind: ExecutionErrorKind::Timeout,
+                                message: format!(
+                                    "execution timed out after {}ms",
+                                    config.timeout.as_millis()
+                                ),
+                                stack: None,
+                            })
+                        }
+                    }
+                }
+                () = cancel.cancelled() => {
+                    run_cancel.cancel();
+                    Err(ExecuteError {
+                        kind: ExecutionErrorKind::Cancelled,
+                        message: "execution cancelled by client".to_string(),
+                        stack: None,
+                    })
+                }
             };
 
             let duration_ms = started.elapsed().as_millis() as u64;
@@ -137,13 +192,18 @@ impl CodeExecutor for QuickJsExecutor {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared execution state is required across the QuickJS host boundary"
+)]
 async fn run_in_quickjs(
     code: String,
     bindings: Vec<ToolBinding>,
     invoker: Arc<dyn ToolInvoker>,
     outer_handle: Handle,
     config: ExecutionConfig,
+    deadline: Instant,
+    cancel: CancellationToken,
     console: ConsoleCollector,
     tool_calls: Arc<AtomicUsize>,
     interrupt_reason: Arc<Mutex<Option<ExecutionErrorKind>>>,
@@ -159,12 +219,20 @@ async fn run_in_quickjs(
     runtime.set_max_stack_size(config.max_stack_size).await;
 
     let steps = Arc::new(AtomicU64::new(0));
-    let deadline = Instant::now() + config.timeout;
     let max_steps = config.max_steps;
     let reason_for_cb = Arc::clone(&interrupt_reason);
+    let cancel_for_cb = cancel.clone();
 
     runtime
         .set_interrupt_handler(Some(Box::new(move || {
+            if cancel_for_cb.is_cancelled() {
+                if let Ok(mut guard) = reason_for_cb.lock()
+                    && guard.is_none()
+                {
+                    *guard = Some(ExecutionErrorKind::Cancelled);
+                }
+                return true;
+            }
             if Instant::now() >= deadline {
                 if let Ok(mut guard) = reason_for_cb.lock()
                     && guard.is_none()
@@ -185,11 +253,12 @@ async fn run_in_quickjs(
         })))
         .await;
 
-    let context = AsyncContext::full(&runtime).await.map_err(|e| ExecuteError {
-        kind: ExecutionErrorKind::Internal,
-        message: format!("failed to initialize QuickJS context: {e}"),
-        stack: None,
-    })?;
+    let context =
+        AsyncContext::custom::<SafeIntrinsics>(&runtime).await.map_err(|e| ExecuteError {
+            kind: ExecutionErrorKind::Internal,
+            message: format!("failed to initialize QuickJS context: {e}"),
+            stack: None,
+        })?;
 
     let binding_map: Arc<HashMap<String, ToolBinding>> =
         Arc::new(bindings.iter().map(|b| (b.mcp_name.clone(), b.clone())).collect());
@@ -198,108 +267,113 @@ async fn run_in_quickjs(
         bindings.iter().map(|b| (b.mcp_name.clone(), b.path_segments.clone())).collect();
     let specs_json = serde_json::to_string(&binding_specs).unwrap_or_else(|_| "[]".to_string());
 
-    let result = context
-        .async_with(async |ctx| -> Result<Value, ExecuteError> {
-            // 1. Build hidden console emitter function.
-            let console_for_fn = console.clone();
-            let log_fn = Function::new(ctx.clone(), move |level_str: String, msg: String| {
-                let level = match level_str.as_str() {
-                    "info" => ConsoleLevel::Info,
-                    "warn" => ConsoleLevel::Warn,
-                    "error" => ConsoleLevel::Error,
-                    "debug" => ConsoleLevel::Debug,
-                    _ => ConsoleLevel::Log,
-                };
-                console_for_fn.push(level, msg);
-            })
-            .map_err(|e| internal_err("failed to bind console emitter", e))?;
+    let result =
+        context
+            .async_with(async |ctx| -> Result<Value, ExecuteError> {
+                // 1. Build hidden console emitter function.
+                let console_for_fn = console.clone();
+                let log_fn = Function::new(ctx.clone(), move |level_str: String, msg: String| {
+                    let level = match level_str.as_str() {
+                        "info" => ConsoleLevel::Info,
+                        "warn" => ConsoleLevel::Warn,
+                        "error" => ConsoleLevel::Error,
+                        "debug" => ConsoleLevel::Debug,
+                        _ => ConsoleLevel::Log,
+                    };
+                    console_for_fn.push(level, msg);
+                })
+                .map_err(|e| internal_err("failed to bind console emitter", e))?;
 
-            // 2. Build hidden async MCP tool invoker function.
-            let invoker_for_fn = Arc::clone(&invoker);
-            let handle_for_fn = outer_handle.clone();
-            let map_for_fn = Arc::clone(&binding_map);
-            let calls_for_fn = Arc::clone(&tool_calls);
-            let err_for_fn = Arc::clone(&last_tool_error);
-            let cfg_for_fn = config.clone();
+                // 2. Build hidden async MCP tool invoker function.
+                let invoker_for_fn = Arc::clone(&invoker);
+                let handle_for_fn = outer_handle.clone();
+                let map_for_fn = Arc::clone(&binding_map);
+                let calls_for_fn = Arc::clone(&tool_calls);
+                let err_for_fn = Arc::clone(&last_tool_error);
+                let cfg_for_fn = config.clone();
+                let cancel_for_fn = cancel.clone();
 
-            let invoke_fn = Function::new(
-                ctx.clone(),
-                Async(move |mcp_name: String, args_json: String| {
-                    let invoker = Arc::clone(&invoker_for_fn);
-                    let handle = handle_for_fn.clone();
-                    let bindings = Arc::clone(&map_for_fn);
-                    let calls = Arc::clone(&calls_for_fn);
-                    let last_err = Arc::clone(&err_for_fn);
-                    let cfg = cfg_for_fn.clone();
+                let invoke_fn = Function::new(
+                    ctx.clone(),
+                    Async(move |mcp_name: String, args_json: String| {
+                        let invoker = Arc::clone(&invoker_for_fn);
+                        let handle = handle_for_fn.clone();
+                        let bindings = Arc::clone(&map_for_fn);
+                        let calls = Arc::clone(&calls_for_fn);
+                        let last_err = Arc::clone(&err_for_fn);
+                        let cfg = cfg_for_fn.clone();
+                        let cancel_tok = cancel_for_fn.clone();
 
-                    async move {
-                        let resp = invoke_tool_checked(
-                            &mcp_name,
-                            &args_json,
-                            &bindings,
-                            &invoker,
-                            &handle,
-                            &calls,
-                            &cfg,
-                        )
-                        .await;
+                        async move {
+                            let resp = invoke_tool_checked(
+                                &mcp_name,
+                                &args_json,
+                                &bindings,
+                                &invoker,
+                                &handle,
+                                &calls,
+                                &cfg,
+                                deadline,
+                                &cancel_tok,
+                            )
+                            .await;
 
-                        match resp {
-                            Ok(val) => {
-                                serde_json::json!({ "ok": true, "value": val }).to_string()
-                            }
-                            Err((kind, message)) => {
-                                if let Ok(mut guard) = last_err.lock() {
-                                    *guard = Some((kind, message.clone()));
+                            match resp {
+                                Ok(val) => {
+                                    serde_json::json!({ "ok": true, "value": val }).to_string()
                                 }
-                                serde_json::json!({
-                                    "ok": false,
-                                    "kind": kind.to_string(),
-                                    "message": message,
-                                })
-                                .to_string()
+                                Err((kind, message)) => {
+                                    if let Ok(mut guard) = last_err.lock() {
+                                        *guard = Some((kind, message.clone()));
+                                    }
+                                    serde_json::json!({
+                                        "ok": false,
+                                        "kind": kind.to_string(),
+                                        "message": message,
+                                    })
+                                    .to_string()
+                                }
                             }
                         }
-                    }
-                }),
-            )
-            .map_err(|e| internal_err("failed to bind tool invoker", e))?;
+                    }),
+                )
+                .map_err(|e| internal_err("failed to bind tool invoker", e))?;
 
-            // 3. Bootstrap `globalThis.console` and `globalThis.<namespace>.*` inside a private closure
-            //    so user scripts cannot access raw host hooks.
-            let bootstrap_fn: Function = ctx
-                .eval(BOOTSTRAP_JS)
-                .catch(&ctx)
-                .map_err(|e| map_caught_error(e, &interrupt_reason, &last_tool_error, &config))?;
+                // 3. Bootstrap `globalThis.console` and frozen `globalThis.<namespace>.*` inside a
+                //    private closure; returns a private `serializeResult` helper without exposing any
+                //    host hooks on `globalThis`.
+                let bootstrap_fn: Function = ctx.eval(BOOTSTRAP_JS).catch(&ctx).map_err(|e| {
+                    map_caught_error(e, &interrupt_reason, &last_tool_error, &config)
+                })?;
 
-            let _: JsValue = bootstrap_fn
-                .call((log_fn, invoke_fn, specs_json))
-                .catch(&ctx)
-                .map_err(|e| map_caught_error(e, &interrupt_reason, &last_tool_error, &config))?;
+                let serialize_fn: Function =
+                    bootstrap_fn.call((log_fn, invoke_fn, specs_json)).catch(&ctx).map_err(
+                        |e| map_caught_error(e, &interrupt_reason, &last_tool_error, &config),
+                    )?;
 
-            // 4. Wrap and evaluate user code in an async IIFE, awaiting completion.
-            let wrapped = format!(
-                "(async () => {{\n{code}\n}})().then((__res) => __res === undefined ? \"null\" : JSON.stringify(__res))"
-            );
+                // 4. Wrap and evaluate user code in an async IIFE on line 1 so stack trace line
+                //    numbers align directly with the user's source.
+                let wrapped = format!("(async () => {{ {code}\n}})()");
 
-            let promise: Promise = ctx
-                .eval(wrapped.as_bytes())
-                .catch(&ctx)
-                .map_err(|e| map_caught_error(e, &interrupt_reason, &last_tool_error, &config))?;
+                let promise: Promise = ctx.eval(wrapped.as_bytes()).catch(&ctx).map_err(|e| {
+                    map_caught_error(e, &interrupt_reason, &last_tool_error, &config)
+                })?;
 
-            let json_str: String = promise
-                .into_future()
-                .await
-                .catch(&ctx)
-                .map_err(|e| map_caught_error(e, &interrupt_reason, &last_tool_error, &config))?;
+                let js_val: JsValue = promise.into_future().await.catch(&ctx).map_err(|e| {
+                    map_caught_error(e, &interrupt_reason, &last_tool_error, &config)
+                })?;
 
-            serde_json::from_str::<Value>(&json_str).map_err(|e| ExecuteError {
-                kind: ExecutionErrorKind::RuntimeError,
-                message: format!("failed to serialize script return value as JSON: {e}"),
-                stack: None,
+                let json_str: String = serialize_fn.call((js_val,)).catch(&ctx).map_err(|e| {
+                    map_caught_error(e, &interrupt_reason, &last_tool_error, &config)
+                })?;
+
+                serde_json::from_str::<Value>(&json_str).map_err(|e| ExecuteError {
+                    kind: ExecutionErrorKind::RuntimeError,
+                    message: format!("failed to serialize script return value as JSON: {e}"),
+                    stack: None,
+                })
             })
-        })
-        .await;
+            .await;
 
     // Drain any remaining runtime microtasks cleanly before drop.
     let _ = runtime.idle().await;
@@ -313,6 +387,10 @@ async fn run_in_quickjs(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared execution state is required across the QuickJS host boundary"
+)]
 async fn invoke_tool_checked(
     mcp_name: &str,
     args_json: &str,
@@ -321,7 +399,13 @@ async fn invoke_tool_checked(
     outer_handle: &Handle,
     tool_calls: &AtomicUsize,
     config: &ExecutionConfig,
+    deadline: Instant,
+    cancel: &CancellationToken,
 ) -> Result<Value, (ExecutionErrorKind, String)> {
+    if cancel.is_cancelled() {
+        return Err((ExecutionErrorKind::Cancelled, "execution cancelled".to_string()));
+    }
+
     let Some(binding) = bindings.get(mcp_name) else {
         return Err((
             ExecutionErrorKind::PolicyDenied,
@@ -342,13 +426,17 @@ async fn invoke_tool_checked(
     }
 
     if config.deny_destructive {
-        let is_destructive =
-            binding.annotations.as_ref().and_then(|a| a.destructive_hint) == Some(true);
-        if is_destructive {
+        // Fail-closed per MCP spec: `destructiveHint` defaults to `true` when omitted,
+        // unless `readOnlyHint` is explicitly `true` or `destructiveHint` is explicitly `false`.
+        let explicitly_safe = binding
+            .annotations
+            .as_ref()
+            .is_some_and(|a| a.read_only_hint == Some(true) || a.destructive_hint == Some(false));
+        if !explicitly_safe {
             return Err((
                 ExecutionErrorKind::PolicyDenied,
                 format!(
-                    "tool '{mcp_name}' blocked by deny_destructive sandbox policy (destructive_hint == true)"
+                    "tool '{mcp_name}' blocked by deny_destructive sandbox policy (must declare read_only_hint=true or destructive_hint=false)"
                 ),
             ));
         }
@@ -366,11 +454,13 @@ async fn invoke_tool_checked(
         ));
     }
 
+    // Normalize empty/null arguments to an empty JSON object `{}` so MCP handlers expecting
+    // object parameters for zero-arg tools never reject `None`.
     let arguments: Option<Map<String, Value>> = if args_json.trim().is_empty() {
-        None
+        Some(Map::new())
     } else {
         match serde_json::from_str::<Value>(args_json) {
-            Ok(Value::Null) => None,
+            Ok(Value::Null) => Some(Map::new()),
             Ok(Value::Object(map)) => Some(map),
             Ok(other) => {
                 return Err((
@@ -390,13 +480,45 @@ async fn invoke_tool_checked(
         }
     };
 
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err((
+            ExecutionErrorKind::Timeout,
+            format!("execution timed out after {}ms", config.timeout.as_millis()),
+        ));
+    }
+
     let invoker_owned = Arc::clone(invoker);
     let name_owned = mcp_name.to_string();
 
-    let call_result = outer_handle
-        .spawn(async move { invoker_owned.invoke(&name_owned, arguments).await })
-        .await
-        .map_err(|e| (ExecutionErrorKind::Internal, format!("tool invocation task failed: {e}")))?;
+    let join_handle =
+        outer_handle.spawn(async move { invoker_owned.invoke(&name_owned, arguments).await });
+    let abort_handle = join_handle.abort_handle();
+
+    let call_result = tokio::select! {
+        res = tokio::time::timeout(remaining, join_handle) => {
+            match res {
+                Ok(Ok(inner)) => inner,
+                Ok(Err(e)) => {
+                    return Err((
+                        ExecutionErrorKind::Internal,
+                        format!("tool invocation task failed: {e}"),
+                    ));
+                }
+                Err(_) => {
+                    abort_handle.abort();
+                    return Err((
+                        ExecutionErrorKind::Timeout,
+                        format!("execution timed out after {}ms", config.timeout.as_millis()),
+                    ));
+                }
+            }
+        }
+        () = cancel.cancelled() => {
+            abort_handle.abort();
+            return Err((ExecutionErrorKind::Cancelled, "execution cancelled".to_string()));
+        }
+    };
 
     call_result.map_err(|e| (e.kind, e.message))
 }
@@ -417,6 +539,7 @@ fn map_caught_error(
             ExecutionErrorKind::StepLimit => {
                 format!("execution exceeded max_steps budget ({})", config.max_steps)
             }
+            ExecutionErrorKind::Cancelled => "execution cancelled by client".to_string(),
             other => format!("execution interrupted ({other})"),
         };
         return ExecuteError { kind, message, stack: None };
@@ -503,26 +626,78 @@ fn json_type_name(v: &Value) -> &'static str {
     }
 }
 
-/// Private bootstrap closure that installs `globalThis.console` and the nested
-/// `globalThis.<namespace>.<group>.<fn>` async tool proxies without exposing raw host hooks.
+/// Private bootstrap closure that:
+/// 1. Removes shared-memory globals (`SharedArrayBuffer`, `Atomics`) if present.
+/// 2. Installs frozen `globalThis.console`.
+/// 3. Installs null-prototype, deeply frozen `globalThis.<namespace>.<group>.<fn>` async proxies.
+/// 4. Returns a private `serializeReturnValue` function handling `BigInt`, `Error`, `Map`, `Set`,
+///    and circular references cleanly without exposing host hooks on `globalThis`.
 const BOOTSTRAP_JS: &str = r#"
 (function (__emitLog, __invokeTool, specsJson) {
+  try { delete globalThis.SharedArrayBuffer; } catch (_e) {}
+  try { delete globalThis.Atomics; } catch (_e) {}
+
+  function normalizeForJson(val, seen) {
+    if (val === undefined) return null;
+    if (val === null) return null;
+    const t = typeof val;
+    if (t === "bigint") return val.toString() + "n";
+    if (t !== "object") return val;
+    if (val instanceof Error) {
+      return {
+        name: val.name,
+        message: val.message,
+        stack: val.stack || undefined,
+      };
+    }
+    if (val instanceof Date) return val.toISOString();
+    if (val instanceof RegExp) return val.toString();
+    if (seen.has(val)) return "[Circular]";
+    seen.add(val);
+    if (val instanceof Set) {
+      const arr = [];
+      for (const item of val) arr.push(normalizeForJson(item, seen));
+      return arr;
+    }
+    if (val instanceof Map) {
+      const obj = {};
+      for (const [k, v] of val.entries()) {
+        obj[String(k)] = normalizeForJson(v, seen);
+      }
+      return obj;
+    }
+    if (Array.isArray(val)) {
+      return val.map((item) => normalizeForJson(item, seen));
+    }
+    const out = {};
+    for (const k of Object.keys(val)) {
+      const v = val[k];
+      if (v !== undefined && typeof v !== "function" && typeof v !== "symbol") {
+        out[k] = normalizeForJson(v, seen);
+      }
+    }
+    return out;
+  }
+
+  function serializeReturnValue(val) {
+    if (val === undefined) return "null";
+    try {
+      const normalized = normalizeForJson(val, new WeakSet());
+      const s = JSON.stringify(normalized);
+      return s === undefined ? "null" : s;
+    } catch (_e) {
+      return JSON.stringify(String(val));
+    }
+  }
+
   function safeStringify(val) {
     if (typeof val === "string") return val;
     if (val === undefined) return "undefined";
     if (val === null) return "null";
     if (typeof val === "bigint") return val.toString() + "n";
     if (val instanceof Error) return val.stack || (val.name + ": " + val.message);
-    const seen = new WeakSet();
     try {
-      return JSON.stringify(val, function (_k, v) {
-        if (typeof v === "bigint") return v.toString() + "n";
-        if (typeof v === "object" && v !== null) {
-          if (seen.has(v)) return "[Circular]";
-          seen.add(v);
-        }
-        return v;
-      });
+      return JSON.stringify(normalizeForJson(val, new WeakSet()));
     } catch (_e) {
       return String(val);
     }
@@ -544,20 +719,30 @@ const BOOTSTRAP_JS: &str = r#"
     debug: (...args) => __emitLog("debug", formatArgs(args)),
   });
 
+  function deepFreeze(obj) {
+    if (typeof obj !== "object" || obj === null) return obj;
+    for (const k of Object.keys(obj)) {
+      deepFreeze(obj[k]);
+    }
+    return Object.freeze(obj);
+  }
+
+  const rootNames = new Set();
   const specs = JSON.parse(specsJson);
   for (const [mcpName, segments] of specs) {
     if (!Array.isArray(segments) || segments.length === 0) continue;
+    rootNames.add(segments[0]);
     let cursor = globalThis;
     for (let i = 0; i < segments.length - 1; i++) {
       const seg = segments[i];
       if (typeof cursor[seg] !== "object" || cursor[seg] === null) {
-        cursor[seg] = {};
+        cursor[seg] = Object.create(null);
       }
       cursor = cursor[seg];
     }
     const fnName = segments[segments.length - 1];
-    cursor[fnName] = async function (input) {
-      const payload = input === undefined ? "" : JSON.stringify(input);
+    cursor[fnName] = Object.freeze(async function (input) {
+      const payload = input === undefined ? "{}" : JSON.stringify(input);
       const raw = await __invokeTool(mcpName, payload);
       const parsed = JSON.parse(raw);
       if (!parsed.ok) {
@@ -566,8 +751,16 @@ const BOOTSTRAP_JS: &str = r#"
         throw err;
       }
       return parsed.value;
-    };
+    });
   }
+
+  for (const root of rootNames) {
+    if (typeof globalThis[root] === "object" && globalThis[root] !== null) {
+      deepFreeze(globalThis[root]);
+    }
+  }
+
+  return serializeReturnValue;
 })
 "#;
 

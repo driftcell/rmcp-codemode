@@ -9,6 +9,7 @@ use rmcp_codemode::{
     ToolInvokeError, ToolInvoker,
 };
 use serde_json::{Map, Value, json};
+use tokio_util::sync::CancellationToken;
 
 struct MockInvoker;
 
@@ -27,6 +28,10 @@ impl ToolInvoker for MockInvoker {
                     let b = args.get("b").and_then(Value::as_i64).unwrap_or(0);
                     Ok(json!({ "sum": a + b }))
                 }
+                "ops.ping" => {
+                    // Verify zero-arg JS call sends `Some({})` rather than `None`.
+                    Ok(json!({ "got_object": arguments.is_some() }))
+                }
                 "io.slow" => {
                     tokio::time::sleep(Duration::from_secs(5)).await;
                     Ok(json!({ "done": true }))
@@ -36,6 +41,7 @@ impl ToolInvoker for MockInvoker {
                     message: "upstream boom".to_string(),
                 }),
                 "ops.nuke" => Ok(json!({ "nuked": true })),
+                "ops.unannotated" => Ok(json!({ "ran": true })),
                 _ => Err(ToolInvokeError {
                     kind: ExecutionErrorKind::ToolError,
                     message: format!("unknown mock tool {name}"),
@@ -63,10 +69,16 @@ fn binding(
 
 fn default_bindings() -> Vec<ToolBinding> {
     vec![
-        binding("math.add", &["tools", "math", "add"], Some(true), Some(false)),
+        binding("math.add", &["tools", "math", "add"], Some(true), None),
+        binding("ops.ping", &["tools", "ops", "ping"], Some(true), Some(false)),
         binding("io.slow", &["tools", "io", "slow"], Some(true), Some(false)),
         binding("ops.fail", &["tools", "ops", "fail"], Some(false), Some(false)),
         binding("ops.nuke", &["tools", "ops", "nuke"], Some(false), Some(true)),
+        ToolBinding {
+            mcp_name: "ops.unannotated".to_string(),
+            path_segments: vec!["tools".into(), "ops".into(), "unannotated".into()],
+            annotations: None,
+        },
     ]
 }
 
@@ -82,24 +94,65 @@ async fn executes_async_tools_promise_all_and_captures_console_logs() {
         circular.self = circular;
         console.debug(circular);
 
-        const [r1, r2] = await Promise.all([
+        const [r1, r2, ping] = await Promise.all([
             tools.math.add({ a: 10, b: 5 }),
             tools.math.add({ a: 20, b: 22 }),
+            tools.ops.ping(),
         ]);
-        return { first: r1.sum, second: r2.sum, total: r1.sum + r2.sum };
+        return {
+            first: r1.sum,
+            second: r2.sum,
+            total: r1.sum + r2.sum,
+            pingGotObject: ping.got_object,
+        };
     "#;
 
-    let out = exec.execute(code, &default_bindings(), Arc::new(MockInvoker), &cfg).await;
+    let out = exec
+        .execute(code, &default_bindings(), Arc::new(MockInvoker), &cfg, CancellationToken::new())
+        .await;
 
     assert!(out.ok, "unexpected failure: {:?}", out.error);
-    assert_eq!(out.result, json!({ "first": 15, "second": 42, "total": 57 }));
-    assert_eq!(out.tool_calls, 2);
+    assert_eq!(
+        out.result,
+        json!({ "first": 15, "second": 42, "total": 57, "pingGotObject": true })
+    );
+    assert_eq!(out.tool_calls, 3);
     assert!(!out.logs_truncated);
     assert_eq!(out.logs.len(), 3);
     assert_eq!(out.logs[0].level, ConsoleLevel::Log);
     assert_eq!(out.logs[0].message, "starting 42");
     assert_eq!(out.logs[1].level, ConsoleLevel::Warn);
     assert!(out.logs[2].message.contains("[Circular]"));
+}
+
+#[tokio::test]
+async fn strips_markdown_fences_and_typescript_annotations() {
+    let exec = QuickJsExecutor::new();
+    let cfg = ExecutionConfig::default();
+
+    let ts_code = r#"```ts
+interface AddResult {
+    sum: number;
+}
+type Pair = { a: number; b: number };
+const pair: Pair = { a: 7, b: 8 };
+const res = (await tools.math.add(pair)) as AddResult;
+const double = (n: number): number => n * 2;
+return { doubled: double(res!.sum) };
+```"#;
+
+    let out = exec
+        .execute(
+            ts_code,
+            &default_bindings(),
+            Arc::new(MockInvoker),
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+
+    assert!(out.ok, "TypeScript script should succeed after stripping: {:?}", out.error);
+    assert_eq!(out.result, json!({ "doubled": 30 }));
 }
 
 #[tokio::test]
@@ -112,7 +165,9 @@ async fn enforces_max_steps_and_preserves_prior_logs() {
         while (true) {}
     "#;
 
-    let out = exec.execute(code, &default_bindings(), Arc::new(MockInvoker), &cfg).await;
+    let out = exec
+        .execute(code, &default_bindings(), Arc::new(MockInvoker), &cfg, CancellationToken::new())
+        .await;
 
     assert!(!out.ok);
     assert_eq!(out.error.as_ref().map(|e| e.kind), Some(ExecutionErrorKind::StepLimit));
@@ -121,22 +176,40 @@ async fn enforces_max_steps_and_preserves_prior_logs() {
 }
 
 #[tokio::test]
-async fn enforces_wall_clock_timeout_on_slow_async_tool() {
+async fn enforces_wall_clock_timeout_and_cooperative_cancellation() {
     let exec = QuickJsExecutor::new();
-    let cfg = ExecutionConfig::builder().timeout(Duration::from_millis(120)).build();
 
+    // 1. Timeout on slow async tool
+    let cfg = ExecutionConfig::builder().timeout(Duration::from_millis(120)).build();
     let code = r#"
         console.log("calling slow tool");
         await tools.io.slow();
         return { done: true };
     "#;
 
-    let out = exec.execute(code, &default_bindings(), Arc::new(MockInvoker), &cfg).await;
+    let out = exec
+        .execute(code, &default_bindings(), Arc::new(MockInvoker), &cfg, CancellationToken::new())
+        .await;
 
     assert!(!out.ok);
     assert_eq!(out.error.as_ref().map(|e| e.kind), Some(ExecutionErrorKind::Timeout));
     assert_eq!(out.logs.len(), 1);
     assert_eq!(out.logs[0].message, "calling slow tool");
+
+    // 2. Cooperative cancellation via CancellationToken
+    let cancel = CancellationToken::new();
+    let cancel_trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        cancel_trigger.cancel();
+    });
+
+    let long_cfg = ExecutionConfig::builder().timeout(Duration::from_secs(5)).build();
+    let out =
+        exec.execute(code, &default_bindings(), Arc::new(MockInvoker), &long_cfg, cancel).await;
+
+    assert!(!out.ok);
+    assert_eq!(out.error.as_ref().map(|e| e.kind), Some(ExecutionErrorKind::Cancelled));
 }
 
 #[tokio::test]
@@ -151,6 +224,7 @@ async fn enforces_memory_limit_and_tool_call_limit() {
             &default_bindings(),
             Arc::new(MockInvoker),
             &mem_cfg,
+            CancellationToken::new(),
         )
         .await;
     assert!(!out.ok);
@@ -174,6 +248,7 @@ async fn enforces_memory_limit_and_tool_call_limit() {
             &default_bindings(),
             Arc::new(MockInvoker),
             &call_cfg,
+            CancellationToken::new(),
         )
         .await;
     assert!(!out.ok);
@@ -182,7 +257,7 @@ async fn enforces_memory_limit_and_tool_call_limit() {
 }
 
 #[tokio::test]
-async fn enforces_read_only_only_and_deny_destructive_policies() {
+async fn enforces_read_only_only_and_fail_closed_deny_destructive_policies() {
     let exec = QuickJsExecutor::new();
 
     // read_only_only blocks ops.fail (read_only_hint = false) but allows math.add (read_only_hint = true).
@@ -193,6 +268,7 @@ async fn enforces_read_only_only_and_deny_destructive_policies() {
             &default_bindings(),
             Arc::new(MockInvoker),
             &ro_cfg,
+            CancellationToken::new(),
         )
         .await;
     assert!(ok_out.ok);
@@ -204,12 +280,16 @@ async fn enforces_read_only_only_and_deny_destructive_policies() {
             &default_bindings(),
             Arc::new(MockInvoker),
             &ro_cfg,
+            CancellationToken::new(),
         )
         .await;
     assert!(!denied_out.ok);
     assert_eq!(denied_out.error.as_ref().map(|e| e.kind), Some(ExecutionErrorKind::PolicyDenied));
 
-    // deny_destructive blocks ops.nuke (destructive_hint = true).
+    // Fail-closed deny_destructive:
+    // - blocks ops.nuke (destructive_hint = true)
+    // - blocks ops.unannotated (annotations = None -> defaults destructive per MCP spec)
+    // - allows math.add (read_only_hint = true, destructive_hint = None)
     let no_nuke_cfg = ExecutionConfig::builder().deny_destructive(true).build();
     let nuke_out = exec
         .execute(
@@ -217,14 +297,42 @@ async fn enforces_read_only_only_and_deny_destructive_policies() {
             &default_bindings(),
             Arc::new(MockInvoker),
             &no_nuke_cfg,
+            CancellationToken::new(),
         )
         .await;
     assert!(!nuke_out.ok);
     assert_eq!(nuke_out.error.as_ref().map(|e| e.kind), Some(ExecutionErrorKind::PolicyDenied));
+
+    let unannotated_out = exec
+        .execute(
+            r#"return await tools.ops.unannotated();"#,
+            &default_bindings(),
+            Arc::new(MockInvoker),
+            &no_nuke_cfg,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(!unannotated_out.ok);
+    assert_eq!(
+        unannotated_out.error.as_ref().map(|e| e.kind),
+        Some(ExecutionErrorKind::PolicyDenied)
+    );
+
+    let ro_under_deny = exec
+        .execute(
+            r#"return await tools.math.add({ a: 1, b: 2 });"#,
+            &default_bindings(),
+            Arc::new(MockInvoker),
+            &no_nuke_cfg,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(ro_under_deny.ok);
+    assert_eq!(ro_under_deny.result, json!({ "sum": 3 }));
 }
 
 #[tokio::test]
-async fn tool_errors_are_catchable_in_js_and_host_hooks_stay_private() {
+async fn sandbox_hardening_frozen_namespaces_and_safe_return_serialization() {
     let exec = QuickJsExecutor::new();
     let cfg = ExecutionConfig::default();
 
@@ -235,16 +343,38 @@ async fn tool_errors_are_catchable_in_js_and_host_hooks_stay_private() {
         } catch (e) {
             caught = e.message;
         }
+        const m = new Map([["k", 1]]);
+        const s = new Set(["a", "b"]);
+        const cyc = { x: 1 };
+        cyc.self = cyc;
         return {
             caught,
             hasEmitLog: typeof globalThis.__emitLog !== "undefined",
             hasInvokeTool: typeof globalThis.__invokeTool !== "undefined",
+            hasSharedArrayBuffer: typeof globalThis.SharedArrayBuffer !== "undefined",
+            hasAtomics: typeof globalThis.Atomics !== "undefined",
+            toolsFrozen: Object.isFrozen(tools) && Object.isFrozen(tools.math),
+            toolsNullProto: Object.getPrototypeOf(tools) === null,
+            mapVal: m,
+            setVal: s,
+            cycVal: cyc,
+            errVal: new Error("sample"),
         };
     "#;
 
-    let out = exec.execute(code, &default_bindings(), Arc::new(MockInvoker), &cfg).await;
+    let out = exec
+        .execute(code, &default_bindings(), Arc::new(MockInvoker), &cfg, CancellationToken::new())
+        .await;
     assert!(out.ok, "unexpected error: {:?}", out.error);
     assert_eq!(out.result["caught"], json!("upstream boom"));
     assert_eq!(out.result["hasEmitLog"], json!(false));
     assert_eq!(out.result["hasInvokeTool"], json!(false));
+    assert_eq!(out.result["hasSharedArrayBuffer"], json!(false));
+    assert_eq!(out.result["hasAtomics"], json!(false));
+    assert_eq!(out.result["toolsFrozen"], json!(true));
+    assert_eq!(out.result["toolsNullProto"], json!(true));
+    assert_eq!(out.result["mapVal"], json!({ "k": 1 }));
+    assert_eq!(out.result["setVal"], json!(["a", "b"]));
+    assert_eq!(out.result["cycVal"]["self"], json!("[Circular]"));
+    assert_eq!(out.result["errVal"]["message"], json!("sample"));
 }

@@ -325,7 +325,7 @@ fn build_execute_meta_tool(config: &CodeModeConfig, bindings: &[ToolBinding]) ->
         .clone()
         .unwrap_or_else(|| {
             format!(
-                "Execute pure JavaScript in an isolated sandbox with async/await support. \
+                "Execute JavaScript (erasable TypeScript annotations supported) in an isolated sandbox with async/await. \
                  Invoke discovered tools via `await {ns}.<group>.<tool>(args)` and return the final value with `return {{ ... }}`. \
                  Captured `console.log`/`warn`/`error` output is returned alongside the result.",
                 ns = config.namespace
@@ -338,11 +338,15 @@ fn build_execute_meta_tool(config: &CodeModeConfig, bindings: &[ToolBinding]) ->
                 .iter()
                 .all(|b| b.annotations.as_ref().and_then(|a| a.read_only_hint) == Some(true)));
 
+    // Fail-closed per MCP spec: a tool is potentially destructive unless explicitly marked
+    // `read_only_hint == Some(true)` or `destructive_hint == Some(false)`.
     let any_destructive = !config.execution.deny_destructive
         && !all_read_only
-        && bindings
-            .iter()
-            .any(|b| b.annotations.as_ref().and_then(|a| a.destructive_hint) != Some(false));
+        && bindings.iter().any(|b| {
+            !b.annotations.as_ref().is_some_and(|a| {
+                a.read_only_hint == Some(true) || a.destructive_hint == Some(false)
+            })
+        });
 
     let any_open_world = bindings
         .iter()

@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -6,9 +7,13 @@ use oxc_parser::Parser;
 use oxc_span::SourceType;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::{Json, Parameters};
-use rmcp::model::{CallToolRequestParams, CallToolResult, ErrorData as McpError};
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData as McpError,
+    JsonObject, ListToolsResult, PaginatedRequestParams, Tool,
+};
+use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{ServerHandler, ServiceExt, tool, tool_handler, tool_router};
-use rmcp_codemode::{CodeMode, ExecutionConfig};
+use rmcp_codemode::{CatalogScope, CodeMode, ExecutionConfig, RenderConfig};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -164,6 +169,7 @@ async fn end_to_end_mcp_client_server_codemode_workflow() {
                 .deny_destructive(true)
                 .build(),
         )
+        .render(RenderConfig::builder().max_result_bytes(512).build())
         .build();
 
     let (server_io, client_io) = tokio::io::duplex(64 * 1024);
@@ -200,16 +206,17 @@ async fn end_to_end_mcp_client_server_codemode_workflow() {
         .expect("call system.health");
     assert_eq!(first_text(&health_resp), "healthy");
 
-    // 3. Direct tool call to a CodeModeOnly tool MUST be rejected.
+    // 3. Direct tool call to a CodeModeOnly tool returns a tool-level error (`is_error: Some(true)`)
+    //    so the LLM receives the guidance instead of a protocol-level abort.
     let mut blocked_req = CallToolRequestParams::new("github.pr.list");
     blocked_req.arguments = obj(json!({ "repo": "acme/app" }));
-    let blocked_err = client
-        .call_tool(blocked_req)
-        .await
-        .expect_err("direct call to CodeModeOnly tool must fail");
+    let blocked_resp =
+        client.call_tool(blocked_req).await.expect("tool-level error should be Ok(CallToolResult)");
+    assert!(is_error_response(&blocked_resp), "expected is_error=true for direct:false tool");
+    let blocked_text = first_text(&blocked_resp);
     assert!(
-        blocked_err.to_string().contains("execute_code"),
-        "expected error to guide agent to execute_code, got: {blocked_err}"
+        blocked_text.contains("execute_code") && blocked_text.contains("tools.github.pr.list"),
+        "expected self-correction guidance, got: {blocked_text}"
     );
 
     // 4. search_tools default concise mode with group glob `github.pr.*`.
@@ -251,7 +258,7 @@ async fn end_to_end_mcp_client_server_codemode_workflow() {
     assert!(ts_block.contains("export function list(input: ListInput): Promise<ListOutput>;"));
     assert!(ts_block.contains("@annotations readOnly=true, idempotent=true, openWorld=true"));
 
-    // 6. execute_code runs multi-step async workflow + console.log + return { ... }.
+    // 6. execute_code runs multi-step async workflow (with TypeScript annotations) + console.log.
     let mut exec_req = CallToolRequestParams::new("execute_code");
     exec_req.arguments = obj(json!({
         "code": r#"
@@ -271,7 +278,17 @@ async fn end_to_end_mcp_client_server_codemode_workflow() {
     assert!(exec_text.contains("[log] creating PRs"), "got:\n{exec_text}");
     assert!(exec_text.contains("[info] total listed: 2"), "got:\n{exec_text}");
 
-    // 7. execute_code respects deny_destructive(true) and still returns logs emitted before denial.
+    // 7. Oversized script return payload is truncated cleanly according to `max_result_bytes`.
+    let mut big_req = CallToolRequestParams::new("execute_code");
+    big_req.arguments = obj(json!({
+        "code": r#"return { blob: "x".repeat(2000) };"#
+    }));
+    let big_resp = client.call_tool(big_req).await.expect("execute_code big");
+    assert!(!is_error_response(&big_resp));
+    let big_text = first_text(&big_resp);
+    assert!(big_text.contains("[truncated:"), "expected truncation marker in:\n{big_text}");
+
+    // 8. execute_code respects deny_destructive(true) and still returns logs emitted before denial.
     let mut deny_req = CallToolRequestParams::new("execute_code");
     deny_req.arguments = obj(json!({
         "code": r#"
@@ -286,6 +303,100 @@ async fn end_to_end_mcp_client_server_codemode_workflow() {
     assert!(deny_text.contains("## Execution Failed"), "got:\n{deny_text}");
     assert!(deny_text.contains("policy_denied"), "got:\n{deny_text}");
     assert!(deny_text.contains("[log] attempting destructive call"), "got:\n{deny_text}");
+
+    client.cancel().await.expect("client shutdown");
+    let _ = server_task.await;
+}
+
+/// Custom server that paginates `list_tools` across 2 pages and toggles a dynamic tool
+/// to verify both pagination following and `CatalogScope::PerRequest`.
+#[derive(Clone)]
+struct PaginatedDynamicServer {
+    include_extra: Arc<AtomicBool>,
+}
+
+impl ServerHandler for PaginatedDynamicServer {
+    async fn list_tools(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, McpError> {
+        let cursor = request.and_then(|p| p.cursor);
+        match cursor.as_deref() {
+            None => {
+                let mut page = ListToolsResult::with_all_items(vec![Tool::new(
+                    "page1.alpha",
+                    "First page tool",
+                    Arc::new(JsonObject::new()),
+                )]);
+                page.next_cursor = Some("page-2".to_string());
+                Ok(page)
+            }
+            Some("page-2") => {
+                let mut tools =
+                    vec![Tool::new("page2.beta", "Second page tool", Arc::new(JsonObject::new()))];
+                if self.include_extra.load(Ordering::Relaxed) {
+                    tools.push(Tool::new(
+                        "page2.gamma",
+                        "Dynamic extra tool",
+                        Arc::new(JsonObject::new()),
+                    ));
+                }
+                Ok(ListToolsResult::with_all_items(tools))
+            }
+            Some(_) => Ok(ListToolsResult::with_all_items(vec![])),
+        }
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+            "{{\"called\":\"{}\"}}",
+            request.name
+        ))])
+        .into())
+    }
+}
+
+#[tokio::test]
+async fn follows_list_tools_pagination_and_respects_per_request_scope() {
+    let toggle = Arc::new(AtomicBool::new(false));
+    let inner = PaginatedDynamicServer { include_extra: Arc::clone(&toggle) };
+
+    let server = CodeMode::builder(inner).catalog_scope(CatalogScope::per_request()).build();
+
+    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+    let server_task = tokio::spawn(async move {
+        let running = server.serve(server_io).await.expect("server serve");
+        let _ = running.waiting().await;
+    });
+    let client = ().serve(client_io).await.expect("client connect");
+
+    // Initially page 1 + page 2 (without gamma) are both discovered and callable!
+    let mut exec_req = CallToolRequestParams::new("execute_code");
+    exec_req.arguments = obj(json!({
+        "code": r#"
+            const a = await tools.page1.alpha();
+            const b = await tools.page2.beta();
+            return { a: a.called, b: b.called };
+        "#
+    }));
+    let resp = client.call_tool(exec_req).await.expect("execute paginated tools");
+    assert!(!is_error_response(&resp));
+    let txt = first_text(&resp);
+    assert!(txt.contains("page1.alpha") && txt.contains("page2.beta"), "got:\n{txt}");
+
+    // Flip dynamic flag: because CatalogScope::PerRequest is enabled, `page2.gamma` is
+    // immediately visible on the next request without manual `invalidate_catalog()`.
+    toggle.store(true, Ordering::Relaxed);
+    let mut search_req = CallToolRequestParams::new("search_tools");
+    search_req.arguments = obj(json!({ "group": "page2.*" }));
+    let search_resp = client.call_tool(search_req).await.expect("search dynamic");
+    let search_txt = first_text(&search_resp);
+    assert!(search_txt.contains("tools.page2.gamma"), "expected dynamic tool in:\n{search_txt}");
 
     client.cancel().await.expect("client shutdown");
     let _ = server_task.await;

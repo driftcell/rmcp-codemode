@@ -8,7 +8,7 @@ use rmcp::handler::server::tool::{schema_for_output, schema_for_type};
 use rmcp::model::{JsonObject, Tool, ToolAnnotations};
 use rmcp_codemode::{
     CodeMode, CodeModeConfig, CodeModeError, Exposure, NamespaceStrategy, TsGenOptions,
-    ValidationError, generate_dts,
+    ValidationError, generate_dts, sanitize_identifier,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -198,6 +198,71 @@ fn handles_flat_strategy_hyphens_digits_and_reserved_words() {
     );
     assert!(dts.contains("export function delete_(): Promise<unknown>;"));
     assert!(dts.contains("export function _2fa_verify(): Promise<unknown>;"));
+
+    // Prototype-pollution sensitive identifiers must be escaped.
+    assert_eq!(sanitize_identifier("__proto__"), "__proto___");
+    assert_eq!(sanitize_identifier("constructor"), "constructor_");
+    assert_eq!(sanitize_identifier("prototype"), "prototype_");
+}
+
+#[test]
+fn avoids_ts2411_on_additional_properties_and_preserves_serde_flatten_properties() {
+    // 1. Object with both `properties` and `additionalProperties` -> intersection type, not interface.
+    let mut addl_schema = JsonObject::new();
+    addl_schema.insert("type".into(), json!("object"));
+    addl_schema.insert(
+        "properties".into(),
+        json!({
+            "count": { "type": "integer" },
+            "label": { "type": "string" }
+        }),
+    );
+    addl_schema.insert("required".into(), json!(["count"]));
+    addl_schema.insert("additionalProperties".into(), json!({ "type": "string" }));
+    let t_addl = Tool::new("kv.put", "Store structured + extra fields", Arc::new(addl_schema));
+
+    // 2. `#[serde(flatten)]` schema: sibling `properties` alongside `oneOf` / `allOf`.
+    let mut flatten_schema = JsonObject::new();
+    flatten_schema.insert("type".into(), json!("object"));
+    flatten_schema.insert(
+        "properties".into(),
+        json!({
+            "request_id": { "type": "string" }
+        }),
+    );
+    flatten_schema.insert("required".into(), json!(["request_id"]));
+    flatten_schema.insert(
+        "oneOf".into(),
+        json!([
+            {
+                "type": "object",
+                "properties": { "kind": { "const": "a" }, "a_val": { "type": "number" } },
+                "required": ["kind", "a_val"]
+            },
+            {
+                "type": "object",
+                "properties": { "kind": { "const": "b" }, "b_val": { "type": "boolean" } },
+                "required": ["kind", "b_val"]
+            }
+        ]),
+    );
+    let t_flatten = Tool::new("events.emit", "Emit flattened event", Arc::new(flatten_schema));
+
+    let dts = generate_dts(&[&t_addl, &t_flatten], &TsGenOptions::default());
+    assert_valid_typescript_dts(&dts);
+
+    assert!(
+        dts.contains(
+            "export type PutInput = { count: number; label?: string } & Record<string, string>;"
+        ),
+        "expected intersection type avoiding TS2411:\n{dts}"
+    );
+    assert!(
+        dts.contains("request_id: string")
+            && dts.contains("a_val: number")
+            && dts.contains("b_val: boolean"),
+        "expected sibling properties preserved alongside oneOf:\n{dts}"
+    );
 }
 
 #[derive(Clone)]

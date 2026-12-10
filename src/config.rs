@@ -4,6 +4,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
+use rmcp::service::{RequestContext, RoleServer};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -77,6 +78,72 @@ impl Default for Exposure {
 
 /// Custom function type used by [`NamespaceStrategy::Custom`] to split raw tool names into segments.
 pub type NamespaceSplitter = Arc<dyn Fn(&str) -> Vec<String> + Send + Sync>;
+
+/// Custom function type used by [`CatalogScope::Keyed`] to extract a tenant/session cache key
+/// from an incoming `RequestContext<RoleServer>`.
+pub type CatalogKeyExtractor =
+    Arc<dyn Fn(&RequestContext<RoleServer>) -> Option<String> + Send + Sync>;
+
+/// Caching scope for the compiled tool [`crate::Catalog`].
+///
+/// For single-tenant stdio servers whose tool catalog is identical across all requests,
+/// [`CatalogScope::Global`] (the default) builds the catalog once and reuses it.
+/// For multi-tenant Streamable HTTP servers where `inner.list_tools()` filters tools per
+/// caller (e.g. via `Authorization` or `Mcp-Session-Id` in `RequestContext::extensions`),
+/// use [`CatalogScope::PerRequest`] or [`CatalogScope::Keyed`].
+#[derive(Clone, Default)]
+pub enum CatalogScope {
+    /// Single process-wide cached catalog shared across all requests (default).
+    #[default]
+    Global,
+    /// Rebuild the catalog on every request without cross-request caching.
+    PerRequest,
+    /// Cache compiled catalogs keyed by an extractor closure (e.g. tenant or session ID).
+    ///
+    /// When `extractor` returns `None`, the catalog is built for that request without caching.
+    /// `max_entries` bounds the in-memory cache size (default `128`).
+    Keyed {
+        /// Closure extracting a cache key from the incoming `RequestContext`.
+        extractor: CatalogKeyExtractor,
+        /// Maximum number of distinct keys retained in memory.
+        max_entries: usize,
+    },
+}
+
+impl CatalogScope {
+    /// Convenience constructor for [`CatalogScope::Global`].
+    #[must_use]
+    pub const fn global() -> Self {
+        Self::Global
+    }
+
+    /// Convenience constructor for [`CatalogScope::PerRequest`].
+    #[must_use]
+    pub const fn per_request() -> Self {
+        Self::PerRequest
+    }
+
+    /// Convenience constructor for [`CatalogScope::Keyed`].
+    #[must_use]
+    pub fn keyed<F>(extractor: F, max_entries: usize) -> Self
+    where
+        F: Fn(&RequestContext<RoleServer>) -> Option<String> + Send + Sync + 'static,
+    {
+        Self::Keyed { extractor: Arc::new(extractor), max_entries: max_entries.max(1) }
+    }
+}
+
+impl fmt::Debug for CatalogScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Global => f.write_str("Global"),
+            Self::PerRequest => f.write_str("PerRequest"),
+            Self::Keyed { max_entries, .. } => {
+                f.debug_struct("Keyed").field("max_entries", max_entries).finish()
+            }
+        }
+    }
+}
 
 /// Strategy for grouping MCP tool names into nested TypeScript/JavaScript namespaces.
 #[derive(Clone)]
@@ -320,6 +387,10 @@ pub struct ExecutionConfig {
     /// Maximum wall-clock duration for a single execution.
     pub timeout: Duration,
     /// Maximum QuickJS interrupt-handler callback ticks per execution.
+    ///
+    /// QuickJS invokes the interrupt handler periodically (roughly every 10,000 VM
+    /// bytecode operations), so `10_000` ticks bounds pure-CPU loops cleanly while
+    /// leaving ample headroom for normal orchestration scripts. Set to `0` to disable.
     pub max_steps: u64,
     /// Maximum QuickJS heap memory in bytes.
     pub memory_limit: usize,
@@ -333,15 +404,21 @@ pub struct ExecutionConfig {
     pub max_console_bytes: usize,
     /// Optional policy guard: if `true`, only tools with `read_only_hint == Some(true)` may be called.
     pub read_only_only: bool,
-    /// Optional policy guard: if `true`, tools with `destructive_hint == Some(true)` are blocked.
+    /// Optional fail-closed policy guard: if `true`, blocks any tool that is NOT explicitly
+    /// marked safe (`read_only_hint == Some(true)` or `destructive_hint == Some(false)`),
+    /// matching the MCP specification default where `destructiveHint` defaults to `true`.
     pub deny_destructive: bool,
+    /// Whether to strip common TypeScript type syntax (`: Type`, `as Type`, `satisfies Type`,
+    /// `interface`, `type` aliases, non-null `!`, and Markdown code fences) before evaluating
+    /// in QuickJS. Enabled by default (`true`) so LLM-generated TypeScript executes cleanly.
+    pub strip_typescript: bool,
 }
 
 impl Default for ExecutionConfig {
     fn default() -> Self {
         Self {
             timeout: Duration::from_secs(10),
-            max_steps: 100_000,
+            max_steps: 10_000,
             memory_limit: 64 * 1024 * 1024,
             max_stack_size: 1024 * 1024,
             max_tool_calls: 50,
@@ -349,6 +426,7 @@ impl Default for ExecutionConfig {
             max_console_bytes: 32 * 1024,
             read_only_only: false,
             deny_destructive: false,
+            strip_typescript: true,
         }
     }
 }
@@ -424,10 +502,21 @@ impl ExecutionConfigBuilder {
         self
     }
 
-    /// Enables or disables destructive tool blocking (blocks tools with `destructive_hint == Some(true)`).
+    /// Enables or disables fail-closed destructive tool blocking.
+    ///
+    /// Per the MCP specification, `destructiveHint` defaults to `true` when omitted.
+    /// When enabled, only tools explicitly marked `read_only_hint == Some(true)` or
+    /// `destructive_hint == Some(false)` are permitted.
     #[must_use]
     pub fn deny_destructive(mut self, enable: bool) -> Self {
         self.inner.deny_destructive = enable;
+        self
+    }
+
+    /// Enables or disables lightweight TypeScript syntax & Markdown fence stripping before QuickJS eval.
+    #[must_use]
+    pub fn strip_typescript(mut self, enable: bool) -> Self {
+        self.inner.strip_typescript = enable;
         self
     }
 
@@ -474,6 +563,11 @@ pub struct RenderConfig {
     pub include_structured_search_result: bool,
     /// Whether to pretty-print JSON result payloads inside the rendered execution output.
     pub pretty_json_result: bool,
+    /// Maximum UTF-8 byte length of the serialized JSON return payload rendered into text output.
+    ///
+    /// Protects LLM context windows from oversized script return values. Set to `0` for unlimited.
+    /// Default is `64 KiB` (`65_536` bytes).
+    pub max_result_bytes: usize,
 }
 
 impl Default for RenderConfig {
@@ -482,6 +576,7 @@ impl Default for RenderConfig {
             include_structured_execute_result: false,
             include_structured_search_result: false,
             pretty_json_result: true,
+            max_result_bytes: 64 * 1024,
         }
     }
 }
@@ -519,6 +614,13 @@ impl RenderConfigBuilder {
     #[must_use]
     pub fn pretty_json_result(mut self, enable: bool) -> Self {
         self.inner.pretty_json_result = enable;
+        self
+    }
+
+    /// Sets the maximum UTF-8 byte budget for rendered JSON result payloads (`0` = unlimited).
+    #[must_use]
+    pub fn max_result_bytes(mut self, max_bytes: usize) -> Self {
+        self.inner.max_result_bytes = max_bytes;
         self
     }
 
@@ -570,6 +672,12 @@ pub struct CodeModeConfig {
     pub default_exposure: Exposure,
     /// Ordered exposure overrides (later rules win).
     pub exposure_overrides: Vec<ExposureRule>,
+    /// Caching scope for the compiled tool catalog (default [`CatalogScope::Global`]).
+    pub catalog_scope: CatalogScope,
+    /// Maximum pagination pages followed when collecting tools from `inner.list_tools()`.
+    ///
+    /// Prevents infinite loops against misbehaving upstream MCP servers. Default is `100`.
+    pub max_list_pages: usize,
     /// Meta-tool naming and instructions configuration.
     pub meta_tools: MetaToolsConfig,
     /// BM25F search configuration.
@@ -587,6 +695,8 @@ impl Default for CodeModeConfig {
             namespace_strategy: NamespaceStrategy::default(),
             default_exposure: Exposure::CODE_MODE_ONLY,
             exposure_overrides: Vec::new(),
+            catalog_scope: CatalogScope::Global,
+            max_list_pages: 100,
             meta_tools: MetaToolsConfig::default(),
             search: SearchConfig::default(),
             execution: ExecutionConfig::default(),
@@ -644,6 +754,20 @@ impl CodeModeConfigBuilder {
     #[must_use]
     pub fn override_exposure(mut self, pattern: impl Into<String>, exposure: Exposure) -> Self {
         self.inner.exposure_overrides.push(ExposureRule { pattern: pattern.into(), exposure });
+        self
+    }
+
+    /// Sets the [`CatalogScope`] controlling multi-tenant / per-request catalog caching.
+    #[must_use]
+    pub fn catalog_scope(mut self, scope: CatalogScope) -> Self {
+        self.inner.catalog_scope = scope;
+        self
+    }
+
+    /// Sets the maximum number of `list_tools` pagination pages followed during catalog compilation.
+    #[must_use]
+    pub fn max_list_pages(mut self, max_pages: usize) -> Self {
+        self.inner.max_list_pages = max_pages.max(1);
         self
     }
 

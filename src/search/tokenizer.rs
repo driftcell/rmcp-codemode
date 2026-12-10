@@ -2,6 +2,27 @@
 
 use std::collections::HashSet;
 
+/// Technical singular words ending in `s` that must not be plural-stripped.
+const SINGULAR_EXCEPTIONS: &[&str] = &[
+    "address",
+    "alias",
+    "aws",
+    "dns",
+    "gcs",
+    "https",
+    "k8s",
+    "kubernetes",
+    "macos",
+    "nfs",
+    "postgres",
+    "prometheus",
+    "redis",
+    "series",
+    "status",
+    "tls",
+    "windows",
+];
+
 /// Tokenizer tailored for MCP tool names, descriptions, and JSON Schema fields.
 #[derive(Debug, Clone)]
 pub struct Tokenizer {
@@ -24,7 +45,7 @@ impl Tokenizer {
     /// - Splits ASCII identifiers on separators (`.`, `_`, `-`, `/`, `:`, whitespace) and
     ///   `camelCase` / `PascalCase` boundaries.
     /// - Emits character bigrams (and unigrams for single-character runs) for CJK text.
-    /// - Applies lightweight English plural normalization and removes configured stop words.
+    /// - Applies conservative English plural normalization and removes configured stop words.
     #[must_use]
     pub fn tokenize(&self, text: &str) -> Vec<String> {
         let mut tokens = Vec::new();
@@ -112,9 +133,9 @@ fn split_camel_case(s: &str) -> Vec<&str> {
     parts
 }
 
-/// Conservative English plural normalizer (avoids mangling short tokens or words ending in `ss`).
+/// Conservative English plural normalizer that avoids mangling technical terms (`postgres`, `redis`, `kubernetes`, `status`).
 fn normalize_english_plural(word: &str) -> String {
-    if word.len() <= 3 {
+    if word.len() <= 3 || SINGULAR_EXCEPTIONS.binary_search(&word).is_ok() {
         return word.to_string();
     }
     if let Some(stem) = word.strip_suffix("ies")
@@ -122,7 +143,7 @@ fn normalize_english_plural(word: &str) -> String {
     {
         return format!("{stem}y");
     }
-    if word.ends_with("ses")
+    if word.ends_with("sses")
         || word.ends_with("xes")
         || word.ends_with("zes")
         || word.ends_with("ches")

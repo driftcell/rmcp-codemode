@@ -80,6 +80,30 @@ pub trait OutputRenderer: Send + Sync {
     ) -> Result<String, CodeModeError>;
 }
 
+/// Formats `result` as JSON and enforces [`RenderConfig::max_result_bytes`] on a valid UTF-8 boundary.
+pub(crate) fn format_result_json(result: &serde_json::Value, config: &RenderConfig) -> String {
+    let json = if config.pretty_json_result {
+        serde_json::to_string_pretty(result).unwrap_or_else(|_| "null".to_string())
+    } else {
+        serde_json::to_string(result).unwrap_or_else(|_| "null".to_string())
+    };
+
+    let limit = config.max_result_bytes;
+    if limit == 0 || json.len() <= limit {
+        return json;
+    }
+
+    let mut cut = limit;
+    while cut > 0 && !json.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!(
+        "{}\n... [truncated: showing {cut} of {} bytes; narrow your script's return value]",
+        &json[..cut],
+        json.len()
+    )
+}
+
 /// Lightweight plain-text fallback renderer used when the `templates` feature is disabled.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PlainTextRenderer;
@@ -112,11 +136,7 @@ impl OutputRenderer for PlainTextRenderer {
     ) -> Result<String, CodeModeError> {
         let mut out = String::new();
         if output.ok {
-            let json = if config.pretty_json_result {
-                serde_json::to_string_pretty(&output.result).unwrap_or_else(|_| "null".into())
-            } else {
-                serde_json::to_string(&output.result).unwrap_or_else(|_| "null".into())
-            };
+            let json = format_result_json(&output.result, config);
             out.push_str(&format!("Result:\n```json\n{json}\n```\n"));
         } else if let Some(err) = &output.error {
             out.push_str(&format!("Error ({}): {}\n", err.kind, err.message));

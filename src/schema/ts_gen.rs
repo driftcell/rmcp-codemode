@@ -257,8 +257,16 @@ struct ResolveCtx<'a> {
     in_progress: HashMap<String, String>,
 }
 
+fn has_additional_properties(schema: &Value) -> bool {
+    matches!(schema.get("additionalProperties"), Some(Value::Bool(true) | Value::Object(_)))
+}
+
 fn build_type_decl_body(schema: &Value, ctx: &mut ResolveCtx<'_>) -> TypeDeclBody {
+    // Emit an `export interface` only for pure object schemas without combinators or
+    // `additionalProperties` (mixing typed properties with an index signature inside an
+    // interface causes TypeScript error TS2411; use an intersection type alias instead).
     if is_object_with_properties(schema)
+        && !has_additional_properties(schema)
         && schema.get("oneOf").is_none()
         && schema.get("anyOf").is_none()
         && schema.get("allOf").is_none()
@@ -294,26 +302,6 @@ fn extract_interface_fields(schema: &Value, ctx: &mut ResolveCtx<'_>) -> Vec<Int
             });
         }
     }
-    if let Some(addl) = schema.get("additionalProperties") {
-        match addl {
-            Value::Bool(true) => fields.push(InterfaceField {
-                key: "[key: string]".to_string(),
-                optional: false,
-                ts_type: "unknown".to_string(),
-                doc: None,
-            }),
-            Value::Object(_) => {
-                let val_type = schema_to_ts_type(addl, ctx);
-                fields.push(InterfaceField {
-                    key: "[key: string]".to_string(),
-                    optional: false,
-                    ts_type: val_type,
-                    doc: None,
-                });
-            }
-            _ => {}
-        }
-    }
     fields
 }
 
@@ -347,7 +335,9 @@ fn schema_to_ts_type(schema: &Value, ctx: &mut ResolveCtx<'_>) -> String {
         return if parts.is_empty() { "never".to_string() } else { parts.join(" | ") };
     }
 
-    // oneOf / anyOf
+    let has_sibling_obj = is_object_with_properties(schema) || has_additional_properties(schema);
+
+    // oneOf / anyOf (preserving sibling `properties` e.g. from `#[serde(flatten)]`)
     for kw in ["oneOf", "anyOf"] {
         if let Some(variants) = obj.get(kw).and_then(Value::as_array) {
             let mut parts: Vec<String> = Vec::with_capacity(variants.len());
@@ -357,19 +347,27 @@ fn schema_to_ts_type(schema: &Value, ctx: &mut ResolveCtx<'_>) -> String {
                     parts.push(t);
                 }
             }
-            return if parts.is_empty() { "never".to_string() } else { parts.join(" | ") };
+            let union_ty = if parts.is_empty() { "never".to_string() } else { parts.join(" | ") };
+            if has_sibling_obj {
+                let obj_ty = inline_object_type(schema, ctx);
+                let wrapped =
+                    if union_ty.contains(" | ") { format!("({union_ty})") } else { union_ty };
+                return format!("{obj_ty} & {wrapped}");
+            }
+            return union_ty;
         }
     }
 
-    // allOf
+    // allOf (preserving sibling `properties` e.g. from `#[serde(flatten)]`)
     if let Some(members) = obj.get("allOf").and_then(Value::as_array) {
-        let parts: Vec<String> = members
-            .iter()
-            .map(|m| {
-                let t = schema_to_ts_type(m, ctx);
-                if t.contains(" | ") { format!("({t})") } else { t }
-            })
-            .collect();
+        let mut parts: Vec<String> = Vec::new();
+        if has_sibling_obj {
+            parts.push(inline_object_type(schema, ctx));
+        }
+        for m in members {
+            let t = schema_to_ts_type(m, ctx);
+            parts.push(if t.contains(" | ") { format!("({t})") } else { t });
+        }
         return if parts.is_empty() { "unknown".to_string() } else { parts.join(" & ") };
     }
 
@@ -441,37 +439,35 @@ fn primitive_or_compound_type(ty: &str, schema: &Value, ctx: &mut ResolveCtx<'_>
 }
 
 fn inline_object_type(schema: &Value, ctx: &mut ResolveCtx<'_>) -> String {
-    let has_props =
-        schema.get("properties").and_then(Value::as_object).is_some_and(|p| !p.is_empty());
+    let has_props = is_object_with_properties(schema);
+    let addl_record = match schema.get("additionalProperties") {
+        Some(Value::Bool(true)) => Some("Record<string, unknown>".to_string()),
+        Some(addl @ Value::Object(_)) => {
+            let val_t = schema_to_ts_type(addl, ctx);
+            Some(format!("Record<string, {val_t}>"))
+        }
+        Some(Value::Bool(false)) if !has_props => Some("Record<string, never>".to_string()),
+        _ => None,
+    };
 
     if !has_props {
-        if let Some(addl) = schema.get("additionalProperties") {
-            match addl {
-                Value::Bool(true) => return "Record<string, unknown>".to_string(),
-                Value::Object(_) => {
-                    let val_t = schema_to_ts_type(addl, ctx);
-                    return format!("Record<string, {val_t}>");
-                }
-                Value::Bool(false) => return "Record<string, never>".to_string(),
-                _ => {}
-            }
-        }
-        return "Record<string, unknown>".to_string();
+        return addl_record.unwrap_or_else(|| "Record<string, unknown>".to_string());
     }
 
     let fields = extract_interface_fields(schema, ctx);
     let parts: Vec<String> = fields
         .into_iter()
         .map(|f| {
-            if f.key.starts_with('[') {
-                format!("{}: {}", f.key, f.ts_type)
-            } else {
-                let opt = if f.optional { "?" } else { "" };
-                format!("{}{opt}: {}", f.key, f.ts_type)
-            }
+            let opt = if f.optional { "?" } else { "" };
+            format!("{}{opt}: {}", f.key, f.ts_type)
         })
         .collect();
-    format!("{{ {} }}", parts.join("; "))
+    let props_obj = format!("{{ {} }}", parts.join("; "));
+
+    match addl_record {
+        Some(rec) => format!("{props_obj} & {rec}"),
+        None => props_obj,
+    }
 }
 
 fn resolve_ref(ref_str: &str, ctx: &mut ResolveCtx<'_>) -> String {
@@ -518,12 +514,8 @@ fn render_hoisted_type(ty: &HoistedType, indent: usize, out: &mut String) {
                     write_jsdoc(fdoc, indent + 1, out);
                 }
                 write_indent(indent + 1, out);
-                if field.key.starts_with('[') {
-                    let _ = writeln!(out, "{}: {};", field.key, field.ts_type);
-                } else {
-                    let opt = if field.optional { "?" } else { "" };
-                    let _ = writeln!(out, "{}{opt}: {};", field.key, field.ts_type);
-                }
+                let opt = if field.optional { "?" } else { "" };
+                let _ = writeln!(out, "{}{opt}: {};", field.key, field.ts_type);
             }
             write_indent(indent, out);
             out.push_str("}\n");

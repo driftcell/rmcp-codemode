@@ -1,8 +1,11 @@
 //! JavaScript/TypeScript identifier sanitization and validation helpers.
 
-/// JavaScript/TypeScript reserved words and strict-mode keywords that cannot be used
-/// unescaped as `namespace` or `function` identifiers in `.d.ts` declarations.
+/// JavaScript/TypeScript reserved words, strict-mode keywords, and prototype-pollution
+/// hazard names that must not be used unescaped as `namespace` or `function` identifiers.
+///
+/// NOTE: Kept strictly sorted in ASCII lexicographical order for `binary_search`.
 const RESERVED_WORDS: &[&str] = &[
+    "__proto__",
     "abstract",
     "any",
     "arguments",
@@ -17,6 +20,7 @@ const RESERVED_WORDS: &[&str] = &[
     "catch",
     "class",
     "const",
+    "constructor",
     "continue",
     "debugger",
     "declare",
@@ -57,6 +61,7 @@ const RESERVED_WORDS: &[&str] = &[
     "package",
     "private",
     "protected",
+    "prototype",
     "public",
     "readonly",
     "require",
@@ -100,7 +105,7 @@ pub fn is_valid_js_identifier(ident: &str) -> bool {
     !is_reserved_word(ident)
 }
 
-/// Returns `true` if `word` is a JS/TS reserved keyword.
+/// Returns `true` if `word` is a JS/TS reserved keyword or prototype hazard key.
 #[must_use]
 pub fn is_reserved_word(word: &str) -> bool {
     RESERVED_WORDS.binary_search(&word).is_ok()
@@ -111,7 +116,8 @@ pub fn is_reserved_word(word: &str) -> bool {
 ///
 /// - Replaces any character outside `[a-zA-Z0-9_$]` with `_`.
 /// - Prepends `_` if the segment starts with an ASCII digit.
-/// - Appends `_` if the segment collides with a JS/TS reserved keyword.
+/// - Appends `_` if the segment collides with a JS/TS reserved keyword or prototype key
+///   (`__proto__`, `constructor`, `prototype`).
 #[must_use]
 pub fn sanitize_identifier(raw: &str) -> String {
     if raw.is_empty() {

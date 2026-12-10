@@ -13,7 +13,8 @@
 //!   deduplicated TypeScript `.d.ts` declarations (`detailed`) rendered via **Askama**.
 //! - `execute_code`: Embedded **`rquickjs`** async sandbox where authorized tools are exposed
 //!   under a configurable namespace (default `tools.<group>.<fn>`), with configurable
-//!   wall-clock timeout, step budget, memory/stack limits, optional policy guards
+//!   wall-clock timeout, step budget, memory/stack limits, cooperative cancellation,
+//!   lightweight TypeScript syntax stripping, optional policy guards
 //!   (`read_only_only`, `deny_destructive`), and `console.*` log capture.
 //!
 //! ## Quick Start
@@ -61,7 +62,7 @@
 //!     .execution(
 //!         ExecutionConfig::builder()
 //!             .timeout(Duration::from_secs(10))
-//!             .max_steps(100_000)
+//!             .max_steps(10_000)
 //!             .build(),
 //!     )
 //!     .build();
@@ -84,9 +85,10 @@ pub mod search;
 
 pub use catalog::{Catalog, CatalogEntry, ValidationReport};
 pub use config::{
-    Bm25fWeights, CodeModeConfig, CodeModeConfigBuilder, DEFAULT_STOP_WORDS, ExecutionConfig,
-    ExecutionConfigBuilder, Exposure, ExposureRule, MetaToolsConfig, NamespaceStrategy,
-    RenderConfig, RenderConfigBuilder, SearchConfig, SearchConfigBuilder, SearchFormat,
+    Bm25fWeights, CatalogKeyExtractor, CatalogScope, CodeModeConfig, CodeModeConfigBuilder,
+    DEFAULT_STOP_WORDS, ExecutionConfig, ExecutionConfigBuilder, Exposure, ExposureRule,
+    MetaToolsConfig, NamespaceStrategy, RenderConfig, RenderConfigBuilder, SearchConfig,
+    SearchConfigBuilder, SearchFormat,
 };
 pub use error::{CodeModeError, ExecutionErrorKind, ValidationError};
 pub use handler::{CodeMode, CodeModeBuilder};
@@ -97,6 +99,7 @@ pub use render::{
 };
 #[cfg(feature = "quickjs")]
 pub use runtime::QuickJsExecutor;
+pub use runtime::preprocess::{preprocess_code, strip_markdown_fence};
 pub use runtime::{
     CodeExecutor, ConsoleEntry, ConsoleLevel, ExecuteCodeParams, ExecuteError, ExecuteOutput,
     ToolBinding, ToolInvokeError, ToolInvoker,

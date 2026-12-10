@@ -1,6 +1,7 @@
 //! Sandboxed JavaScript execution abstractions and `rquickjs` runtime bridge.
 
 pub mod console;
+pub mod preprocess;
 #[cfg(feature = "quickjs")]
 pub mod quickjs;
 
@@ -13,6 +14,7 @@ use rmcp::model::ToolAnnotations;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use tokio_util::sync::CancellationToken;
 
 use crate::config::ExecutionConfig;
 use crate::error::ExecutionErrorKind;
@@ -23,7 +25,8 @@ pub use quickjs::QuickJsExecutor;
 /// Parameters accepted by the `execute_code` meta-tool.
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct ExecuteCodeParams {
-    /// Pure JavaScript code body (supports top-level `await`; return output with `return { ... }`).
+    /// JavaScript (or TypeScript with erasable type annotations) code body.
+    /// Supports top-level `await`; return output with `return { ... }`.
     pub code: String,
 }
 
@@ -129,12 +132,14 @@ pub trait ToolInvoker: Send + Sync {
 
 /// Pluggable JavaScript sandbox executor backing `execute_code`.
 pub trait CodeExecutor: Send + Sync {
-    /// Executes `code` with the given tool bindings, async invoker, and resource limits.
+    /// Executes `code` with the given tool bindings, async invoker, resource limits,
+    /// and cooperative cancellation token.
     fn execute<'a>(
         &'a self,
         code: &'a str,
         bindings: &'a [ToolBinding],
         invoker: Arc<dyn ToolInvoker>,
         config: &'a ExecutionConfig,
+        cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = ExecuteOutput> + Send + 'a>>;
 }

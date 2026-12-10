@@ -1,6 +1,7 @@
 //! Transparent `rmcp::ServerHandler` wrapper (`CodeMode<S>`) and `CodeModeBuilder<S>`.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -24,8 +25,8 @@ use tokio::sync::RwLock;
 
 use crate::catalog::{Catalog, ValidationReport};
 use crate::config::{
-    CodeModeConfig, CodeModeConfigBuilder, ExecutionConfig, Exposure, MetaToolsConfig,
-    NamespaceStrategy, RenderConfig, SearchConfig,
+    CatalogScope, CodeModeConfig, CodeModeConfigBuilder, ExecutionConfig, Exposure,
+    MetaToolsConfig, NamespaceStrategy, RenderConfig, SearchConfig,
 };
 use crate::error::{CodeModeError, ExecutionErrorKind};
 #[cfg(feature = "templates")]
@@ -50,7 +51,8 @@ use crate::search::{SearchQuery, SearchToolsParams, ToolSearcher};
 pub struct CodeMode<S> {
     inner: Arc<S>,
     config: Arc<CodeModeConfig>,
-    catalog: Arc<RwLock<Option<Arc<Catalog>>>>,
+    global_catalog: Arc<RwLock<Option<Arc<Catalog>>>>,
+    keyed_catalogs: Arc<RwLock<HashMap<String, Arc<Catalog>>>>,
     #[cfg(feature = "search")]
     custom_searcher: Option<Arc<dyn ToolSearcher>>,
     executor: Arc<dyn CodeExecutor>,
@@ -62,7 +64,8 @@ impl<S> Clone for CodeMode<S> {
         Self {
             inner: Arc::clone(&self.inner),
             config: Arc::clone(&self.config),
-            catalog: Arc::clone(&self.catalog),
+            global_catalog: Arc::clone(&self.global_catalog),
+            keyed_catalogs: Arc::clone(&self.keyed_catalogs),
             #[cfg(feature = "search")]
             custom_searcher: self.custom_searcher.clone(),
             executor: Arc::clone(&self.executor),
@@ -99,11 +102,16 @@ impl<S: ServerHandler> CodeMode<S> {
         &self.config
     }
 
-    /// Drops the lazily compiled tool catalog so the next request rebuilds it from
+    /// Drops all cached tool catalogs so subsequent requests rebuild them from
     /// `inner.list_tools(...)`. Useful for servers whose tool set changes dynamically.
     pub async fn invalidate_catalog(&self) {
-        let mut guard = self.catalog.write().await;
-        *guard = None;
+        *self.global_catalog.write().await = None;
+        self.keyed_catalogs.write().await.clear();
+    }
+
+    /// Drops a single cached catalog entry when using [`CatalogScope::Keyed`].
+    pub async fn invalidate_catalog_for(&self, key: &str) {
+        self.keyed_catalogs.write().await.remove(key);
     }
 
     /// Validates raw tools directly (for unit tests without needing a live `RequestContext`).
@@ -148,25 +156,101 @@ impl<S: ServerHandler> CodeMode<S> {
         catalog.render_all_dts(&self.config)
     }
 
+    /// Fetches all pages from `inner.list_tools` by following `next_cursor` up to
+    /// `config.max_list_pages`.
+    async fn fetch_all_inner_tools(
+        &self,
+        context: RequestContext<RoleServer>,
+    ) -> Result<Vec<Tool>, McpError> {
+        let max_pages = self.config.max_list_pages.max(1);
+        let mut all_tools = Vec::new();
+        let mut cursor: Option<String> = None;
+
+        for _ in 0..max_pages {
+            let params = cursor.take().map(|c| {
+                let mut p = PaginatedRequestParams::default();
+                p.cursor = Some(c);
+                p
+            });
+            let page = self.inner.list_tools(params, context.clone()).await?;
+            all_tools.extend(page.tools);
+
+            match page.next_cursor {
+                Some(next) if !next.is_empty() => cursor = Some(next),
+                _ => break,
+            }
+        }
+
+        Ok(all_tools)
+    }
+
     async fn get_or_build_catalog(
         &self,
         context: RequestContext<RoleServer>,
     ) -> Result<Arc<Catalog>, McpError> {
-        if let Some(existing) = self.catalog.read().await.as_ref() {
-            return Ok(Arc::clone(existing));
+        match &self.config.catalog_scope {
+            CatalogScope::Global => {
+                if let Some(existing) = self.global_catalog.read().await.as_ref() {
+                    return Ok(Arc::clone(existing));
+                }
+
+                let tools = self.fetch_all_inner_tools(context).await?;
+                let built = Arc::new(Catalog::build(
+                    tools,
+                    &self.config,
+                    #[cfg(feature = "search")]
+                    self.custom_searcher.clone(),
+                ));
+
+                let mut guard = self.global_catalog.write().await;
+                let cached = guard.get_or_insert_with(|| Arc::clone(&built));
+                Ok(Arc::clone(cached))
+            }
+            CatalogScope::PerRequest => {
+                let tools = self.fetch_all_inner_tools(context).await?;
+                Ok(Arc::new(Catalog::build(
+                    tools,
+                    &self.config,
+                    #[cfg(feature = "search")]
+                    self.custom_searcher.clone(),
+                )))
+            }
+            CatalogScope::Keyed { extractor, max_entries } => {
+                let Some(key) = extractor(&context) else {
+                    let tools = self.fetch_all_inner_tools(context).await?;
+                    return Ok(Arc::new(Catalog::build(
+                        tools,
+                        &self.config,
+                        #[cfg(feature = "search")]
+                        self.custom_searcher.clone(),
+                    )));
+                };
+
+                if let Some(existing) = self.keyed_catalogs.read().await.get(&key) {
+                    return Ok(Arc::clone(existing));
+                }
+
+                let tools = self.fetch_all_inner_tools(context).await?;
+                let built = Arc::new(Catalog::build(
+                    tools,
+                    &self.config,
+                    #[cfg(feature = "search")]
+                    self.custom_searcher.clone(),
+                ));
+
+                let mut guard = self.keyed_catalogs.write().await;
+                if let Some(existing) = guard.get(&key) {
+                    return Ok(Arc::clone(existing));
+                }
+                if guard.len() >= (*max_entries).max(1)
+                    && let Some(evict_key) = guard.keys().next().cloned()
+                {
+                    guard.remove(&evict_key);
+                }
+                guard.insert(key, Arc::clone(&built));
+                Ok(built)
+            }
         }
-
-        let listed = self.inner.list_tools(None, context).await?;
-        let built = Arc::new(Catalog::build(
-            listed.tools,
-            &self.config,
-            #[cfg(feature = "search")]
-            self.custom_searcher.clone(),
-        ));
-
-        let mut guard = self.catalog.write().await;
-        let cached = guard.get_or_insert_with(|| Arc::clone(&built));
-        Ok(Arc::clone(cached))
     }
 
     #[cfg(feature = "search")]
@@ -203,10 +287,9 @@ impl<S: ServerHandler> CodeMode<S> {
                             .tool
                             .description
                             .as_deref()
-                            .map(str::trim)
+                            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
                             .filter(|s| !s.is_empty())
-                            .unwrap_or("(no description)")
-                            .replace('\n', " ");
+                            .unwrap_or_else(|| "(no description)".to_string());
                         Some(ConciseToolView {
                             mcp_name: hit.mcp_name.clone(),
                             js_path: hit.js_path.clone(),
@@ -281,12 +364,19 @@ impl<S: ServerHandler> CodeMode<S> {
             }
         };
 
+        let cancel = context.ct.clone();
         let invoker: Arc<dyn ToolInvoker> =
             Arc::new(ServerHandlerInvoker { inner: Arc::clone(&self.inner), context });
 
         let output = self
             .executor
-            .execute(&params.code, &catalog.code_mode_bindings, invoker, &self.config.execution)
+            .execute(
+                &params.code,
+                &catalog.code_mode_bindings,
+                invoker,
+                &self.config.execution,
+                cancel,
+            )
             .await;
 
         let rendered = self
@@ -440,6 +530,8 @@ impl<S: ServerHandler> CodeModeBuilder<S> {
             .namespace(config.namespace)
             .namespace_strategy(config.namespace_strategy)
             .default_exposure(config.default_exposure)
+            .catalog_scope(config.catalog_scope)
+            .max_list_pages(config.max_list_pages)
             .meta_tools(config.meta_tools)
             .search(config.search)
             .execution(config.execution)
@@ -483,6 +575,20 @@ impl<S: ServerHandler> CodeModeBuilder<S> {
     #[must_use]
     pub fn override_group(self, group_glob: impl Into<String>, exposure: Exposure) -> Self {
         self.override_exposure(group_glob, exposure)
+    }
+
+    /// Sets the [`CatalogScope`] controlling multi-tenant / per-request catalog caching.
+    #[must_use]
+    pub fn catalog_scope(mut self, scope: CatalogScope) -> Self {
+        self.config = self.config.catalog_scope(scope);
+        self
+    }
+
+    /// Sets the maximum pagination pages followed when reading tools from `inner.list_tools()`.
+    #[must_use]
+    pub fn max_list_pages(mut self, max_pages: usize) -> Self {
+        self.config = self.config.max_list_pages(max_pages);
+        self
     }
 
     /// Sets the [`MetaToolsConfig`].
@@ -574,7 +680,8 @@ impl<S: ServerHandler> CodeModeBuilder<S> {
         CodeMode {
             inner: Arc::new(self.inner),
             config: Arc::new(self.config.build()),
-            catalog: Arc::new(RwLock::new(None)),
+            global_catalog: Arc::new(RwLock::new(None)),
+            keyed_catalogs: Arc::new(RwLock::new(HashMap::new())),
             #[cfg(feature = "search")]
             custom_searcher: self.custom_searcher,
             executor,
@@ -636,14 +743,15 @@ impl<S: ServerHandler> ServerHandler for CodeMode<S> {
 
         if let Some(entry) = catalog.entries.get(name) {
             if !entry.exposure.direct {
-                return Err(McpError::invalid_params(
-                    format!(
-                        "Tool '{name}' is not directly exposed. Discover it with '{}' and invoke it via '{}'.",
-                        self.config.meta_tools.search_tool_name,
-                        self.config.meta_tools.execute_tool_name,
-                    ),
-                    None,
-                ));
+                // Return a tool-level error (`is_error: Some(true)`) instead of a JSON-RPC
+                // protocol error so MCP clients surface the self-correction hint to the LLM.
+                let msg = format!(
+                    "Tool '{name}' is not directly exposed in `tools/list`. Discover its TypeScript signature with '{}' and invoke it via `await {}(args)` inside '{}'.",
+                    self.config.meta_tools.search_tool_name,
+                    entry.js_path,
+                    self.config.meta_tools.execute_tool_name,
+                );
+                return Ok(CallToolResult::error(vec![ContentBlock::text(msg)]).into());
             }
             return self.inner.call_tool(request, context).await;
         }
@@ -652,7 +760,8 @@ impl<S: ServerHandler> ServerHandler for CodeMode<S> {
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        if let Ok(guard) = self.catalog.try_read()
+        if matches!(self.config.catalog_scope, CatalogScope::Global)
+            && let Ok(guard) = self.global_catalog.try_read()
             && let Some(cat) = guard.as_ref()
         {
             #[cfg(feature = "search")]
