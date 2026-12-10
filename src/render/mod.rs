@@ -110,6 +110,23 @@ pub struct PlainTextRenderer;
 
 impl OutputRenderer for PlainTextRenderer {
     fn render_search_concise(&self, view: &SearchConciseView) -> Result<String, CodeModeError> {
+        if view.matched.is_empty() {
+            let mut out = match &view.group {
+                Some(group) => {
+                    format!("Tools in group `{group}` (0 of {} shown):\n\n", view.total_matched)
+                }
+                None => format!("Matched 0 of {} tool(s):\n\n", view.total_matched),
+            };
+            out.push_str("No matching tools found.");
+            if !view.available_groups.is_empty() {
+                out.push_str(&format!(" Available groups: {}.", view.available_groups.join(", ")));
+            }
+            if !view.not_found.is_empty() {
+                out.push_str(&format!("\nNot found: {}", view.not_found.join(", ")));
+            }
+            return Ok(out);
+        }
+
         let mut out =
             format!("Matched {} of {} tool(s):\n", view.matched.len(), view.total_matched);
         for t in &view.matched {
@@ -123,7 +140,14 @@ impl OutputRenderer for PlainTextRenderer {
 
     fn render_search_detailed(&self, view: &SearchDetailedView) -> Result<String, CodeModeError> {
         if view.matched_count == 0 {
-            return Ok("No matching tools found.".to_string());
+            let mut out = String::from("No matching tools found.");
+            if !view.available_groups.is_empty() {
+                out.push_str(&format!(" Available groups: {}.", view.available_groups.join(", ")));
+            }
+            if !view.not_found.is_empty() {
+                out.push_str(&format!(" Not found: {}.", view.not_found.join(", ")));
+            }
+            return Ok(out);
         }
         Ok(format!("```ts\n{}\n```", view.dts))
     }
