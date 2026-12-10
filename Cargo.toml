@@ -6,7 +6,7 @@ rust-version = "1.88"
 license = "MIT"
 description = "Code Mode middleware for rmcp: TypeScript .d.ts generation, BM25F tool search, Askama templates, and sandboxed rquickjs execution."
 readme = "README.md"
-repository = "https://github.com/modelcontextprotocol/rust-sdk"
+repository = "https://github.com/driftcell/rmcp-codemode"
 keywords = ["mcp", "rmcp", "codemode", "quickjs", "ai"]
 categories = ["asynchronous", "development-tools"]
 
