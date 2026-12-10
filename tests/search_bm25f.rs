@@ -164,3 +164,21 @@ fn exact_tools_lookup_tracks_hits_and_missing_names() {
     assert_eq!(names, vec!["github.pr.create", "gmail.send_email"]);
     assert_eq!(res.not_found, vec!["nonexistent.tool"]);
 }
+
+#[test]
+fn zero_max_limit_is_defensively_clamped_to_one() {
+    let entries = vec![
+        indexed("alpha.one", "First", schema_for_type::<CreatePrArgs>()),
+        indexed("alpha.two", "Second", schema_for_type::<CreatePrArgs>()),
+    ];
+    let config = SearchConfig { max_limit: 0, ..SearchConfig::default() };
+    let searcher = Bm25fSearcher::build(entries, config, "tools");
+
+    let res = searcher.search(&SearchQuery::default());
+    assert_eq!(res.hits.len(), 1);
+    assert_eq!(res.total_matched, 2);
+
+    let res = searcher.search(&SearchQuery { limit: Some(0), ..Default::default() });
+    assert_eq!(res.hits.len(), 1);
+    assert_eq!(res.total_matched, 2);
+}

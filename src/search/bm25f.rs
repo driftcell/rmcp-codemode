@@ -137,8 +137,8 @@ impl Bm25fSearcher {
 
 impl ToolSearcher for Bm25fSearcher {
     fn search(&self, query: &SearchQuery) -> SearchOutcome {
-        let limit =
-            query.limit.unwrap_or(self.config.default_limit).clamp(1, self.config.max_limit);
+        let max_limit = self.config.max_limit.max(1);
+        let limit = query.limit.unwrap_or(self.config.default_limit).clamp(1, max_limit);
 
         // 1. Exact tool lookup mode (`tools: [...]`).
         if let Some(exact_names) = &query.tools

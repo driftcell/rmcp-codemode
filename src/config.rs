@@ -281,7 +281,7 @@ pub struct SearchConfig {
     pub default_format: SearchFormat,
     /// Default maximum number of tools returned when `limit` is omitted.
     pub default_limit: usize,
-    /// Hard upper bound on `limit`.
+    /// Hard upper bound on `limit`. Zero is treated as one, including direct field mutation.
     pub max_limit: usize,
     /// Whether to append top-level group counts to `search_tools`'s tool description.
     pub inject_group_hints: bool,
