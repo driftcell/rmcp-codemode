@@ -182,3 +182,68 @@ fn zero_max_limit_is_defensively_clamped_to_one() {
     assert_eq!(res.hits.len(), 1);
     assert_eq!(res.total_matched, 2);
 }
+
+#[test]
+fn unicode_tokenizer_normalizes_scripts_accents_and_identifier_boundaries() {
+    let tok = Tokenizer::new(rmcp_codemode::DEFAULT_STOP_WORDS.iter().copied());
+
+    assert_eq!(tok.tokenize("Поиск заказов"), vec!["поиск", "заказов"]);
+    assert_eq!(tok.tokenize("ПОИСК"), vec!["поиск"]);
+    assert_eq!(tok.tokenize("Café Résumé naïve Über"), vec!["cafe", "resume", "naive", "uber"]);
+    assert_eq!(tok.tokenize("CaféRésumé"), vec!["cafe", "resume"]);
+    assert_eq!(tok.tokenize("Cafe\u{0301}"), vec!["cafe"]);
+    assert_eq!(tok.tokenize("ＦＯＯ"), vec!["foo"]);
+    assert_eq!(tok.tokenize("客户订单"), vec!["客户", "户订", "订单"]);
+    assert_eq!(tok.tokenize("HTTPRequest"), vec!["http", "request"]);
+
+    let tok = Tokenizer::new(["CAFÉ", "ПОИСК"]);
+    assert!(tok.tokenize("Café Поиск").is_empty());
+}
+
+#[test]
+fn unicode_queries_match_instead_of_browsing_all() {
+    let entries = vec![
+        indexed("docs.search", "Поиск заказов и клиентов.", schema_for_type::<CreatePrArgs>()),
+        indexed("food.menu", "Café menu with résumé uploads.", schema_for_type::<SendEmailArgs>()),
+        indexed("github.pr.create", "Create a pull request.", schema_for_type::<CreatePrArgs>()),
+    ];
+    let searcher = Bm25fSearcher::build(entries, SearchConfig::default(), "tools");
+
+    for query in ["Заказов", "ПОИСК"] {
+        let res = searcher.search(&SearchQuery { query: Some(query.into()), ..Default::default() });
+        assert_eq!(res.hits.len(), 1, "query={query}");
+        assert_eq!(res.hits[0].mcp_name, "docs.search");
+        assert!(res.hits[0].score > 0.0);
+    }
+
+    for query in ["CAFÉ", "cafe", "Cafe\u{0301}"] {
+        let res = searcher.search(&SearchQuery { query: Some(query.into()), ..Default::default() });
+        assert_eq!(res.hits.len(), 1, "query={query}");
+        assert_eq!(res.hits[0].mcp_name, "food.menu");
+        assert!(res.hits[0].score > 0.0);
+    }
+}
+
+#[test]
+fn nonblank_tokenless_queries_return_empty_instead_of_browsing_all() {
+    let searcher = sample_searcher();
+
+    for query in ["the and of", "!!!", "🙂"] {
+        let res = searcher.search(&SearchQuery { query: Some(query.into()), ..Default::default() });
+        assert!(res.hits.is_empty(), "query={query}");
+        assert_eq!(res.total_matched, 0, "query={query}");
+    }
+
+    let res = searcher.search(&SearchQuery {
+        query: Some("the".into()),
+        group: Some("github".into()),
+        ..Default::default()
+    });
+    assert!(res.hits.is_empty());
+    assert_eq!(res.resolved_group.as_deref(), Some("github"));
+
+    for query in [None, Some(String::new()), Some("   ".into()), Some("*".into())] {
+        let res = searcher.search(&SearchQuery { query, ..Default::default() });
+        assert_eq!(res.total_matched, 5);
+    }
+}

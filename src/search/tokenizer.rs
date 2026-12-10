@@ -1,6 +1,9 @@
-//! Identifier-aware tokenizer with CJK bigram support and tool-domain stop-word filtering.
+//! Unicode-aware tokenizer with identifier splitting, CJK bigrams, and stop-word filtering.
 
 use std::collections::HashSet;
+
+use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::is_combining_mark;
 
 /// Technical singular words ending in `s` that must not be plural-stripped.
 const SINGULAR_EXCEPTIONS: &[&str] = &[
@@ -37,46 +40,62 @@ impl Tokenizer {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        Self { stop_words: stop_words.into_iter().map(|s| s.into().to_ascii_lowercase()).collect() }
+        Self {
+            stop_words: stop_words
+                .into_iter()
+                .map(|s| {
+                    let word = s.into();
+                    normalize_word(&word).to_lowercase()
+                })
+                .collect(),
+        }
     }
 
-    /// Tokenizes arbitrary text into normalized search terms.
+    /// Tokenizes text into normalized search terms.
     ///
-    /// - Splits ASCII identifiers on separators (`.`, `_`, `-`, `/`, `:`, whitespace) and
-    ///   `camelCase` / `PascalCase` boundaries.
+    /// - Splits Unicode identifiers on separators and `camelCase` / `PascalCase` boundaries.
+    /// - Uses Unicode lowercase plus NFKD diacritic removal, so composed/decomposed accents match.
     /// - Emits character bigrams (and unigrams for single-character runs) for CJK text.
     /// - Applies conservative English plural normalization and removes configured stop words.
+    ///
+    /// This is not locale-aware full case folding or transliteration. Scripts requiring lexical
+    /// segmentation without a dedicated tokenizer still use contiguous runs.
     #[must_use]
     pub fn tokenize(&self, text: &str) -> Vec<String> {
         let mut tokens = Vec::new();
-        let mut ascii_buf = String::new();
+        let mut word_buf = String::new();
         let mut cjk_buf: Vec<char> = Vec::new();
 
         for ch in text.chars() {
             if is_cjk(ch) {
-                flush_ascii(&mut ascii_buf, &self.stop_words, &mut tokens);
+                flush_word(&mut word_buf, &self.stop_words, &mut tokens);
                 cjk_buf.push(ch);
-            } else if ch.is_ascii_alphanumeric() {
+            } else if ch.is_alphanumeric() || (is_combining_mark(ch) && !word_buf.is_empty()) {
                 flush_cjk(&mut cjk_buf, &mut tokens);
-                ascii_buf.push(ch);
+                word_buf.push(ch);
             } else {
-                flush_ascii(&mut ascii_buf, &self.stop_words, &mut tokens);
+                flush_word(&mut word_buf, &self.stop_words, &mut tokens);
                 flush_cjk(&mut cjk_buf, &mut tokens);
             }
         }
 
-        flush_ascii(&mut ascii_buf, &self.stop_words, &mut tokens);
+        flush_word(&mut word_buf, &self.stop_words, &mut tokens);
         flush_cjk(&mut cjk_buf, &mut tokens);
         tokens
     }
 }
 
-fn flush_ascii(buf: &mut String, stop_words: &HashSet<String>, out: &mut Vec<String>) {
+fn normalize_word(word: &str) -> String {
+    word.nfkd().filter(|ch| !is_combining_mark(*ch)).collect()
+}
+
+fn flush_word(buf: &mut String, stop_words: &HashSet<String>, out: &mut Vec<String>) {
     if buf.is_empty() {
         return;
     }
-    for part in split_camel_case(buf) {
-        let lower = part.to_ascii_lowercase();
+    let normalized = normalize_word(buf);
+    for part in split_camel_case(&normalized) {
+        let lower = part.to_lowercase();
         let norm = normalize_english_plural(&lower);
         if norm.is_empty() || stop_words.contains(&norm) {
             continue;
@@ -105,29 +124,25 @@ fn flush_cjk(buf: &mut Vec<char>, out: &mut Vec<String>) {
 
 /// Splits `camelCase`, `PascalCase`, and `HTTPRequest` style runs into sub-words.
 fn split_camel_case(s: &str) -> Vec<&str> {
-    let bytes = s.as_bytes();
-    if bytes.is_empty() {
-        return Vec::new();
-    }
     let mut parts = Vec::new();
+    let mut iter = s.char_indices().peekable();
+    let Some((_, mut prev)) = iter.next() else {
+        return parts;
+    };
     let mut start = 0usize;
 
-    for i in 1..bytes.len() {
-        let prev = bytes[i - 1];
-        let curr = bytes[i];
-        let next = bytes.get(i + 1).copied();
-
-        let boundary = (prev.is_ascii_lowercase() && curr.is_ascii_uppercase())
-            || (prev.is_ascii_digit() && curr.is_ascii_alphabetic())
-            || (prev.is_ascii_alphabetic() && curr.is_ascii_digit())
-            || (prev.is_ascii_uppercase()
-                && curr.is_ascii_uppercase()
-                && next.is_some_and(|n| n.is_ascii_lowercase()));
+    while let Some((idx, curr)) = iter.next() {
+        let next = iter.peek().map(|(_, ch)| *ch);
+        let boundary = (prev.is_lowercase() && curr.is_uppercase())
+            || (prev.is_numeric() && curr.is_alphabetic())
+            || (prev.is_alphabetic() && curr.is_numeric())
+            || (prev.is_uppercase() && curr.is_uppercase() && next.is_some_and(char::is_lowercase));
 
         if boundary {
-            parts.push(&s[start..i]);
-            start = i;
+            parts.push(&s[start..idx]);
+            start = idx;
         }
+        prev = curr;
     }
     parts.push(&s[start..]);
     parts

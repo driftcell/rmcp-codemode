@@ -372,7 +372,7 @@ impl SearchConfigBuilder {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        self.inner.stop_words = words.into_iter().map(|s| s.into().to_ascii_lowercase()).collect();
+        self.inner.stop_words = words.into_iter().map(|s| s.into().to_lowercase()).collect();
         self
     }
 
