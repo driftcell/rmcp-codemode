@@ -156,6 +156,30 @@ return { doubled: double(res!.sum) };
 }
 
 #[tokio::test]
+async fn preserves_javascript_contextual_keywords_during_typescript_preprocessing() {
+    let exec = QuickJsExecutor::new();
+    let code = r#"
+        const as = 40;
+        let satisfies = 2;
+        const identity = (type) => type;
+        return { total: as + satisfies, identity: identity(1) };
+    "#;
+
+    let out = exec
+        .execute(
+            code,
+            &default_bindings(),
+            Arc::new(MockInvoker),
+            &ExecutionConfig::default(),
+            CancellationToken::new(),
+        )
+        .await;
+
+    assert!(out.ok, "valid JavaScript should survive preprocessing: {:?}", out.error);
+    assert_eq!(out.result, json!({ "total": 42, "identity": 1 }));
+}
+
+#[tokio::test]
 async fn enforces_max_steps_and_preserves_prior_logs() {
     let exec = QuickJsExecutor::new();
     let cfg = ExecutionConfig::builder().timeout(Duration::from_secs(5)).max_steps(200).build();
