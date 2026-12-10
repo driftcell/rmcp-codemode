@@ -7,6 +7,10 @@ Instead of flooding an LLM's context window with dozens or hundreds of full JSON
 - **`search_tools`**: Fielded **BM25F** keyword search, namespace/group glob filtering (`github.*`, `github.pr.*`), and exact tool lookup—returning compact `concise` summaries by default or deduplicated TypeScript `.d.ts` declarations (`detailed`) rendered with **Askama**.
 - **`execute_code`**: Embedded **`rquickjs`** async sandbox where authorized tools are bound under a configurable namespace (`tools.<group>.<tool>`), with configurable wall-clock timeout, interrupt step budget, memory/stack caps, optional policy guards (`read_only_only`, `deny_destructive`), and `console.*` log capture.
 
+## Architecture
+
+![Architecture overview showing how CodeMode wraps an rmcp server with search_tools and execute_code.](docs/architecture.svg)
+
 ## Quick Start
 
 Add `rmcp-codemode` to your `Cargo.toml`:
