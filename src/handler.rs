@@ -1,7 +1,9 @@
 //! Transparent `rmcp::ServerHandler` wrapper (`CodeMode<S>`) and `CodeModeBuilder<S>`.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+#[cfg(feature = "search")]
+use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;

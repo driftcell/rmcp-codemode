@@ -27,6 +27,7 @@ pub struct IndexedTool {
 #[derive(Debug, Default, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct SearchToolsParams {
     /// Keyword search query (BM25F). Also accepts glob patterns like `"github.pr.*"`.
+    /// Non-blank text with no searchable terms returns zero hits; omit it to browse.
     #[serde(default)]
     pub query: Option<String>,
     /// Restrict search to a group prefix or glob, e.g. `"github"`, `"github.pr"`, `"github.pr.*"`.
@@ -46,7 +47,7 @@ pub struct SearchToolsParams {
 /// Internal search query passed to [`ToolSearcher::search`].
 #[derive(Debug, Default, Clone)]
 pub struct SearchQuery {
-    /// Optional keyword query string.
+    /// Optional keyword query string. Non-blank text with no searchable terms returns zero hits.
     pub query: Option<String>,
     /// Optional group prefix/glob filter.
     pub group: Option<String>,

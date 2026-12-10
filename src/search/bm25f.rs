@@ -205,9 +205,18 @@ impl ToolSearcher for Bm25fSearcher {
             .collect();
 
         let query_terms = self.tokenizer.tokenize(&effective_query);
+        let has_explicit_query = !effective_query.trim().is_empty();
 
         // 3. Pure browse mode (no keyword query terms).
         if query_terms.is_empty() {
+            if has_explicit_query {
+                return SearchOutcome {
+                    hits: Vec::new(),
+                    total_matched: 0,
+                    not_found: Vec::new(),
+                    resolved_group,
+                };
+            }
             let mut hits: Vec<SearchHit> = candidate_indices
                 .into_iter()
                 .map(|idx| SearchHit {

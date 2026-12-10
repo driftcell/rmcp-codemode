@@ -1104,6 +1104,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
+ "unicode-normalization",
 ]
 
 [[package]]
