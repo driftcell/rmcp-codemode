@@ -38,8 +38,22 @@ impl Bm25fSearcher {
         config: SearchConfig,
         root_namespace: impl Into<String>,
     ) -> Self {
-        let root_namespace = root_namespace.into();
         let tokenizer = Tokenizer::new(config.stop_words.iter().cloned());
+        Self::build_with_tokenizer(entries, config, root_namespace, tokenizer)
+    }
+
+    /// Builds an index with a caller-provided tokenizer.
+    ///
+    /// With `search-zh`, use [`Tokenizer::with_zh_domain_words`] to inject domain terms. Custom
+    /// Jieba dictionaries have different search-mode sub-gram behavior in jieba-rs 0.12.
+    #[must_use]
+    pub fn build_with_tokenizer(
+        entries: Vec<IndexedTool>,
+        config: SearchConfig,
+        root_namespace: impl Into<String>,
+        tokenizer: Tokenizer,
+    ) -> Self {
+        let root_namespace = root_namespace.into();
 
         let mut docs = Vec::with_capacity(entries.len());
         let mut total_len = [0usize; 4];
@@ -204,7 +218,7 @@ impl ToolSearcher for Bm25fSearcher {
             .map(|(idx, _)| idx)
             .collect();
 
-        let query_terms = self.tokenizer.tokenize(&effective_query);
+        let query_terms = self.tokenizer.tokenize_query(&effective_query);
         let has_explicit_query = !effective_query.trim().is_empty();
 
         // 3. Pure browse mode (no keyword query terms).
@@ -285,10 +299,10 @@ fn extract_doc_fields(tool: &Tool, group_segments: &[String], tokenizer: &Tokeni
     }
 
     let raw_tokens = [
-        tokenizer.tokenize(&name_text),
-        tokenizer.tokenize(desc_text),
-        tokenizer.tokenize(&schema_names),
-        tokenizer.tokenize(&schema_descs),
+        tokenizer.tokenize_index(&name_text),
+        tokenizer.tokenize_index(desc_text),
+        tokenizer.tokenize_index(&schema_names),
+        tokenizer.tokenize_index(&schema_descs),
     ];
 
     let mut tf = [HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new()];

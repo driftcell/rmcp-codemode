@@ -38,3 +38,11 @@ msrv-update:
 msrv-check:
     @cargo +{{ msrv-toolchain }} check --locked --manifest-path ci/msrv/Cargo.toml --all-features
     @cargo +{{ msrv-toolchain }} check --locked --manifest-path ci/msrv/Cargo.toml --no-default-features
+
+[group('ci')]
+test-search:
+    @RUST_BACKTRACE=1 cargo test --locked --package rmcp-codemode --no-default-features --features search --lib --test search_bm25f
+
+[group('ci')]
+test-search-zh:
+    @RUST_BACKTRACE=1 cargo test --locked --package rmcp-codemode --no-default-features --features search-zh --lib --test search_bm25f --test search_zh

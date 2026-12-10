@@ -30,6 +30,14 @@ const SINGULAR_EXCEPTIONS: &[&str] = &[
 #[derive(Debug, Clone)]
 pub struct Tokenizer {
     stop_words: HashSet<String>,
+    #[cfg(feature = "search-zh")]
+    zh: super::zh::Segmenter,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum TokenizeTarget {
+    Index,
+    Query,
 }
 
 impl Tokenizer {
@@ -48,20 +56,55 @@ impl Tokenizer {
                     normalize_word(&word).to_lowercase()
                 })
                 .collect(),
+            #[cfg(feature = "search-zh")]
+            zh: super::zh::Segmenter::default(),
         }
     }
 
-    /// Tokenizes text into normalized search terms.
+    /// Builds a Jieba-backed tokenizer with custom Han domain words.
     ///
-    /// - Splits Unicode identifiers on separators and `camelCase` / `PascalCase` boundaries.
-    /// - Uses Unicode lowercase plus NFKD diacritic removal, so composed/decomposed accents match.
-    /// - Emits character bigrams (and unigrams for single-character runs) for CJK text.
-    /// - Applies conservative English plural normalization and removes configured stop words.
-    ///
-    /// This is not locale-aware full case folding or transliteration. Scripts requiring lexical
-    /// segmentation without a dedicated tokenizer still use contiguous runs.
+    /// Custom words use a separate dictionary instance. In jieba-rs 0.12, custom dictionary
+    /// materialization does not preserve the default static dictionary's search-mode sub-gram
+    /// behavior, so test domain-specific recall when enabling this option.
+    #[cfg(feature = "search-zh")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "search-zh")))]
+    #[must_use]
+    pub fn with_zh_domain_words<I, S, J, T>(stop_words: I, domain_words: J) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+        J: IntoIterator<Item = T>,
+        T: Into<String>,
+    {
+        let domain_words: Vec<String> = domain_words.into_iter().map(Into::into).collect();
+        let mut tokenizer = Self::new(stop_words);
+        tokenizer.zh = super::zh::Segmenter::new(&domain_words);
+        tokenizer
+    }
+
+    /// Tokenizes a query. This is the query-mode counterpart of [`Tokenizer::tokenize_index`].
     #[must_use]
     pub fn tokenize(&self, text: &str) -> Vec<String> {
+        self.tokenize_query(text)
+    }
+
+    /// Tokenizes document text, using Jieba search mode when `search-zh` is enabled.
+    #[must_use]
+    pub fn tokenize_index(&self, text: &str) -> Vec<String> {
+        self.tokenize_for(text, TokenizeTarget::Index)
+    }
+
+    /// Tokenizes query text, using precise Jieba segmentation when `search-zh` is enabled.
+    ///
+    /// Unicode input uses lowercase plus NFKD diacritic removal. Without `search-zh`, Han,
+    /// Kana, and Hangul text uses the existing bigram fallback.
+    #[must_use]
+    pub fn tokenize_query(&self, text: &str) -> Vec<String> {
+        self.tokenize_for(text, TokenizeTarget::Query)
+    }
+
+    #[cfg(not(feature = "search-zh"))]
+    fn tokenize_for(&self, text: &str, _target: TokenizeTarget) -> Vec<String> {
         let mut tokens = Vec::new();
         let mut word_buf = String::new();
         let mut cjk_buf: Vec<char> = Vec::new();
@@ -82,6 +125,56 @@ impl Tokenizer {
         flush_word(&mut word_buf, &self.stop_words, &mut tokens);
         flush_cjk(&mut cjk_buf, &mut tokens);
         tokens
+    }
+
+    #[cfg(feature = "search-zh")]
+    fn tokenize_for(&self, text: &str, target: TokenizeTarget) -> Vec<String> {
+        let mut tokens = Vec::new();
+        let mut word_buf = String::new();
+        let mut han_buf = String::new();
+        let mut cjk_buf: Vec<char> = Vec::new();
+
+        for ch in text.chars() {
+            if super::zh::is_han(ch) {
+                flush_word(&mut word_buf, &self.stop_words, &mut tokens);
+                flush_cjk(&mut cjk_buf, &mut tokens);
+                han_buf.push(ch);
+            } else if is_cjk(ch) {
+                flush_word(&mut word_buf, &self.stop_words, &mut tokens);
+                self.flush_han(&mut han_buf, target, &mut tokens);
+                cjk_buf.push(ch);
+            } else if ch.is_alphanumeric() || (is_combining_mark(ch) && !word_buf.is_empty()) {
+                flush_cjk(&mut cjk_buf, &mut tokens);
+                self.flush_han(&mut han_buf, target, &mut tokens);
+                word_buf.push(ch);
+            } else {
+                flush_word(&mut word_buf, &self.stop_words, &mut tokens);
+                flush_cjk(&mut cjk_buf, &mut tokens);
+                self.flush_han(&mut han_buf, target, &mut tokens);
+            }
+        }
+
+        flush_word(&mut word_buf, &self.stop_words, &mut tokens);
+        flush_cjk(&mut cjk_buf, &mut tokens);
+        self.flush_han(&mut han_buf, target, &mut tokens);
+        tokens
+    }
+
+    #[cfg(feature = "search-zh")]
+    fn flush_han(&self, buf: &mut String, target: TokenizeTarget, out: &mut Vec<String>) {
+        if buf.is_empty() {
+            return;
+        }
+        let words = match target {
+            TokenizeTarget::Index => self.zh.index(buf),
+            TokenizeTarget::Query => self.zh.query(buf),
+        };
+        for word in words {
+            if !word.is_empty() && !self.stop_words.contains(word) {
+                out.push(word.to_string());
+            }
+        }
+        buf.clear();
     }
 }
 
@@ -184,5 +277,7 @@ fn is_cjk(ch: char) -> bool {
             | 0x3040..=0x309F
             | 0x30A0..=0x30FF
             | 0xAC00..=0xD7AF
+            | 0x20000..=0x2FA1F
+            | 0x30000..=0x323AF
     )
 }

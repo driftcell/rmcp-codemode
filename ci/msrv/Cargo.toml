@@ -8,6 +8,7 @@ publish = false
 default = ["quickjs", "search", "templates"]
 quickjs = ["rmcp-codemode/quickjs"]
 search = ["rmcp-codemode/search"]
+search-zh = ["rmcp-codemode/search-zh"]
 templates = ["rmcp-codemode/templates"]
 
 [dependencies]

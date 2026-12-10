@@ -193,7 +193,11 @@ fn unicode_tokenizer_normalizes_scripts_accents_and_identifier_boundaries() {
     assert_eq!(tok.tokenize("CaféRésumé"), vec!["cafe", "resume"]);
     assert_eq!(tok.tokenize("Cafe\u{0301}"), vec!["cafe"]);
     assert_eq!(tok.tokenize("ＦＯＯ"), vec!["foo"]);
-    assert_eq!(tok.tokenize("客户订单"), vec!["客户", "户订", "订单"]);
+    let cjk = tok.tokenize("客户订单");
+    #[cfg(feature = "search-zh")]
+    assert_eq!(cjk, vec!["客户", "订单"]);
+    #[cfg(not(feature = "search-zh"))]
+    assert_eq!(cjk, vec!["客户", "户订", "订单"]);
     assert_eq!(tok.tokenize("HTTPRequest"), vec!["http", "request"]);
 
     let tok = Tokenizer::new(["CAFÉ", "ПОИСК"]);
@@ -246,4 +250,13 @@ fn nonblank_tokenless_queries_return_empty_instead_of_browsing_all() {
         let res = searcher.search(&SearchQuery { query, ..Default::default() });
         assert_eq!(res.total_matched, 5);
     }
+}
+
+#[cfg(not(feature = "search-zh"))]
+#[test]
+fn han_uses_bigrams_when_jieba_is_disabled() {
+    let tokenizer = Tokenizer::new(rmcp_codemode::DEFAULT_STOP_WORDS.iter().copied());
+    assert_eq!(tokenizer.tokenize_query("南京市"), ["南京", "京市"]);
+    assert_eq!(tokenizer.tokenize_index("南京市"), ["南京", "京市"]);
+    assert_eq!(tokenizer.tokenize("南京市"), tokenizer.tokenize_query("南京市"));
 }

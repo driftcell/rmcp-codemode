@@ -86,9 +86,9 @@ pub mod search;
 pub use catalog::{Catalog, CatalogEntry, ValidationReport};
 pub use config::{
     Bm25fWeights, CatalogKeyExtractor, CatalogScope, CodeModeConfig, CodeModeConfigBuilder,
-    DEFAULT_STOP_WORDS, ExecutionConfig, ExecutionConfigBuilder, Exposure, ExposureRule,
-    MetaToolsConfig, NamespaceStrategy, RenderConfig, RenderConfigBuilder, SearchConfig,
-    SearchConfigBuilder, SearchFormat,
+    DEFAULT_STOP_WORDS, DEFAULT_ZH_STOP_WORDS, ExecutionConfig, ExecutionConfigBuilder, Exposure,
+    ExposureRule, MetaToolsConfig, NamespaceStrategy, RenderConfig, RenderConfigBuilder,
+    SearchConfig, SearchConfigBuilder, SearchFormat,
 };
 pub use error::{CodeModeError, ExecutionErrorKind, ValidationError};
 pub use handler::{CodeMode, CodeModeBuilder};

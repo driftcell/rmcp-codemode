@@ -161,9 +161,12 @@ Internal `rmcp_codemode/exposure` metadata is stripped automatically before `too
 | :--- | :---: | :--- |
 | `quickjs` | Yes | Enables the built-in `rquickjs` (`QuickJsExecutor`) sandbox runtime |
 | `search` | Yes | Enables the built-in fielded `Bm25fSearcher` and `search_tools` meta-tool |
+| `search-zh` | No | Adds opt-in Jieba lexical segmentation for Han text; implies `search` |
 | `templates` | Yes | Enables compile-time Askama templates (`AskamaRenderer`) for agent-friendly output |
 
 All three subsystems are backed by public traits (`CodeExecutor`, `ToolSearcher`, `OutputRenderer`) so you can swap in custom implementations or use `rmcp_codemode::schema::generate_dts` standalone with `--no-default-features`.
+
+With `search-zh`, Han runs use Jieba search-mode indexing and precise query segmentation; Kana/Hangul retain the bigram fallback. `DEFAULT_ZH_STOP_WORDS` is merged into the default stop-word list. Custom Han domain terms can be injected with `Tokenizer::with_zh_domain_words` and `Bm25fSearcher::build_with_tokenizer`, then supplied through `CodeModeBuilder::searcher`. This avoids changing `SearchConfig`'s public shape. In jieba-rs 0.12, custom dictionary materialization has different search-mode sub-gram behavior from the default static dictionary. The feature is native-oriented because the embedded dictionary uses `include-flate`/zstd.
 
 ## MSRV & License
 

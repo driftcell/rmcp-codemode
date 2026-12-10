@@ -292,7 +292,8 @@ pub struct SearchConfig {
     pub inject_group_hints: bool,
     /// BM25F field weights and parameters.
     pub weights: Bm25fWeights,
-    /// Domain stop words removed during tokenization.
+    /// Domain stop words removed during tokenization. With `search-zh`, the defaults also
+    /// include [`DEFAULT_ZH_STOP_WORDS`].
     pub stop_words: Vec<String>,
 }
 
@@ -302,15 +303,28 @@ pub const DEFAULT_STOP_WORDS: &[&str] = &[
     "it", "of", "on", "or", "that", "the", "this", "to", "was", "were", "will", "with",
 ];
 
+/// Default Chinese function words used when `search-zh` is enabled. Action verbs are preserved.
+pub const DEFAULT_ZH_STOP_WORDS: &[&str] = &[
+    "的", "了", "和", "与", "或", "在", "中", "为", "对", "将", "把", "等", "及", "用于", "通过",
+    "以及", "并且", "而", "也", "都", "就", "被", "从", "到",
+];
+
 impl Default for SearchConfig {
     fn default() -> Self {
+        let stop_words: Vec<String> = DEFAULT_STOP_WORDS.iter().map(|s| (*s).to_string()).collect();
+        #[cfg(feature = "search-zh")]
+        let stop_words = {
+            let mut words = stop_words;
+            words.extend(DEFAULT_ZH_STOP_WORDS.iter().map(|s| (*s).to_string()));
+            words
+        };
         Self {
             default_format: SearchFormat::Concise,
             default_limit: 10,
             max_limit: 30,
             inject_group_hints: true,
             weights: Bm25fWeights::default(),
-            stop_words: DEFAULT_STOP_WORDS.iter().map(|s| (*s).to_string()).collect(),
+            stop_words,
         }
     }
 }
