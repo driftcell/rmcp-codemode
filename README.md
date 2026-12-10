@@ -1,0 +1,153 @@
+# `rmcp-codemode`
+
+Minimal-intrusion **Code Mode** middleware for [`rmcp`](https://crates.io/crates/rmcp) 3.x MCP servers.
+
+Instead of flooding an LLM's context window with dozens or hundreds of full JSON Schemas in `tools/list`, wrap your existing `rmcp::ServerHandler` in `CodeMode` to collapse your tool catalog into two progressive-disclosure meta-tools:
+
+- **`search_tools`**: Fielded **BM25F** keyword search, namespace/group glob filtering (`github.*`, `github.pr.*`), and exact tool lookup—returning compact `concise` summaries by default or deduplicated TypeScript `.d.ts` declarations (`detailed`) rendered with **Askama**.
+- **`execute_code`**: Embedded **`rquickjs`** async sandbox where authorized tools are bound under a configurable namespace (`tools.<group>.<tool>`), with configurable wall-clock timeout, interrupt step budget, memory/stack caps, optional policy guards (`read_only_only`, `deny_destructive`), and `console.*` log capture.
+
+## Quick Start
+
+Add `rmcp-codemode` to your `Cargo.toml`:
+
+```toml
+[dependencies]
+rmcp = { version = "3.13", features = ["server", "macros", "transport-io"] }
+rmcp-codemode = "0.1"
+```
+
+Keep your existing `#[tool_router]` and `#[tool_handler]` untouched—just wrap your server with `CodeMode::new(...)` or `CodeMode::builder(...)`:
+
+```rust
+use std::time::Duration;
+use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::wrapper::{Json, Parameters};
+use rmcp::{ErrorData as McpError, ServerHandler, ServiceExt, tool, tool_handler, tool_router};
+use rmcp_codemode::{CodeMode, ExecutionConfig, Exposure, NamespaceStrategy};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+#[derive(Deserialize, JsonSchema)]
+struct CreatePrReq {
+    /// Repository in "owner/repo" format.
+    repo: String,
+    /// Pull request title.
+    title: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct CreatePrResp {
+    /// Assigned PR number.
+    number: u64,
+    url: String,
+}
+
+#[derive(Clone)]
+struct MyServer {
+    tool_router: ToolRouter<Self>,
+}
+
+#[tool_router]
+impl MyServer {
+    fn new() -> Self {
+        Self { tool_router: Self::tool_router() }
+    }
+
+    /// Default exposure is `CodeModeOnly`: hidden from `tools/list`,
+    /// discoverable via `search_tools`, and callable as `tools.github.pr.create(...)`.
+    #[tool(
+        name = "github.pr.create",
+        description = "Create a new GitHub pull request.",
+        annotations(read_only_hint = false, destructive_hint = false, open_world_hint = true)
+    )]
+    async fn create_pr(&self, Parameters(req): Parameters<CreatePrReq>) -> Result<Json<CreatePrResp>, McpError> {
+        Ok(Json(CreatePrResp {
+            number: 42,
+            url: format!("https://github.com/{}/pull/42", req.repo),
+        }))
+    }
+
+    /// Opt-in direct exposure via `meta = rmcp_codemode::meta::direct()`.
+    #[tool(
+        name = "system.health",
+        description = "Check server health.",
+        annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false),
+        meta = rmcp_codemode::meta::direct()
+    )]
+    async fn health(&self) -> Result<String, McpError> {
+        Ok("ok".into())
+    }
+}
+
+#[tool_handler(router = self.tool_router)]
+impl ServerHandler for MyServer {}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let server = CodeMode::builder(MyServer::new())
+        .namespace("tools")
+        .namespace_strategy(NamespaceStrategy::delimiter("."))
+        .execution(
+            ExecutionConfig::builder()
+                .timeout(Duration::from_secs(10))
+                .max_steps(100_000)
+                .memory_limit(64 * 1024 * 1024)
+                .max_tool_calls(50)
+                .deny_destructive(false)
+                .build(),
+        )
+        .build();
+
+    let running = server.serve(rmcp::transport::stdio()).await?;
+    running.waiting().await?;
+    Ok(())
+}
+```
+
+## Controlling Tool Exposure
+
+Every tool has three orthogonal flags in `Exposure { direct, search, code_mode }`:
+
+| Preset | `direct` | `search` | `code_mode` | Behavior |
+| :--- | :---: | :---: | :---: | :--- |
+| `Exposure::CODE_MODE_ONLY` (default) | `false` | `true` | `true` | Hidden from `tools/list`; direct `tools/call` rejected; discoverable & runnable in Code Mode |
+| `Exposure::DIRECT` | `true` | `false` | `false` | Listed in `tools/list` and directly callable; excluded from Code Mode |
+| `Exposure::ALL` | `true` | `true` | `true` | Listed & directly callable AND usable in Code Mode |
+| `Exposure::INTERNAL_CODE_ONLY` | `false` | `false` | `true` | Unlisted and unsearchable, but callable inside `execute_code` |
+| `Exposure::HIDDEN` | `false` | `false` | `false` | Disabled everywhere |
+
+Configure per-tool via `#[tool(..., meta = rmcp_codemode::meta::direct())]` or in bulk via the Builder:
+
+```rust
+let server = CodeMode::builder(MyServer::new())
+    .override_exposure("system.health", Exposure::DIRECT)
+    .override_group("admin.*", Exposure::ALL)
+    .build();
+```
+
+Internal `rmcp_codemode/exposure` metadata is stripped automatically before `tools/list` leaves the server.
+
+## Progressive Discovery & Execution Flow
+
+1. **Discover (`concise`, default)**:
+   `search_tools({ group: "github.pr.*" })` or `search_tools({ query: "pull request review" })` returns compact summaries with annotation badges (`[read-only, idempotent]`).
+2. **Inspect (`detailed`)**:
+   `search_tools({ tools: ["github.pr.create", "github.pr.list"], format: "detailed" })` returns deduplicated TypeScript `.d.ts` declarations with JSDoc comments and `@annotations`.
+3. **Execute**:
+   `execute_code({ code: "const pr = await tools.github.pr.create({ repo: 'acme/app', title: 'Hi' }); console.log('created', pr.number); return { pr };" })` runs in an isolated QuickJS runtime and returns the JSON result together with captured `console.*` logs.
+
+## Feature Flags
+
+| Feature | Default | Description |
+| :--- | :---: | :--- |
+| `quickjs` | Yes | Enables the built-in `rquickjs` (`QuickJsExecutor`) sandbox runtime |
+| `search` | Yes | Enables the built-in fielded `Bm25fSearcher` and `search_tools` meta-tool |
+| `templates` | Yes | Enables compile-time Askama templates (`AskamaRenderer`) for agent-friendly output |
+
+All three subsystems are backed by public traits (`CodeExecutor`, `ToolSearcher`, `OutputRenderer`) so you can swap in custom implementations or use `rmcp_codemode::schema::generate_dts` standalone with `--no-default-features`.
+
+## MSRV & License
+
+- **MSRV**: Rust `1.88` (matching `rmcp` 3.x)
+- **License**: MIT, Copyright (c) 2026 Driftcell

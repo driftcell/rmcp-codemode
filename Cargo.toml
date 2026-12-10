@@ -1,0 +1,38 @@
+[package]
+name = "rmcp-codemode"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "Code Mode middleware for rmcp: TypeScript .d.ts generation, BM25F tool search, Askama templates, and sandboxed rquickjs execution."
+readme = "README.md"
+repository = "https://github.com/modelcontextprotocol/rust-sdk"
+keywords = ["mcp", "rmcp", "codemode", "quickjs", "ai"]
+categories = ["asynchronous", "development-tools"]
+
+[features]
+default = ["quickjs", "search", "templates"]
+quickjs = ["dep:rquickjs"]
+search = []
+templates = ["dep:askama"]
+
+[dependencies]
+rmcp = { version = "3.13", default-features = false, features = ["server", "schemars"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+schemars = "1.2"
+tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+thiserror = "2.0"
+rquickjs = { version = "0.15", optional = true, features = ["futures"] }
+askama = { version = "0.16", optional = true }
+
+[dev-dependencies]
+rmcp = { version = "3.13", features = ["server", "client", "macros", "transport-async-rw", "transport-io"] }
+tokio = { version = "1", features = ["full"] }
+oxc_allocator = "0.162"
+oxc_parser = "0.162"
+oxc_span = "0.162"
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

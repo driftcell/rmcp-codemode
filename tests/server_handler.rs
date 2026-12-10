@@ -1,0 +1,292 @@
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use oxc_allocator::Allocator;
+use oxc_parser::Parser;
+use oxc_span::SourceType;
+use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::wrapper::{Json, Parameters};
+use rmcp::model::{CallToolRequestParams, CallToolResult, ErrorData as McpError};
+use rmcp::{ServerHandler, ServiceExt, tool, tool_handler, tool_router};
+use rmcp_codemode::{CodeMode, ExecutionConfig};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+/// Request to create a pull request.
+#[derive(Debug, Deserialize, JsonSchema)]
+struct CreatePrReq {
+    /// Repository slug, e.g. "owner/repo".
+    repo: String,
+    /// Pull request title.
+    title: String,
+}
+
+/// Created pull request record.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+struct PrRecord {
+    /// Pull request number.
+    number: u64,
+    /// Repository slug.
+    repo: String,
+    /// Pull request title.
+    title: String,
+}
+
+/// Request to list pull requests in a repository.
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ListPrReq {
+    /// Repository slug.
+    repo: String,
+}
+
+/// List of pull requests.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct ListPrResp {
+    /// Matching pull requests.
+    items: Vec<PrRecord>,
+}
+
+/// Request to delete a branch permanently.
+#[derive(Debug, Deserialize, JsonSchema)]
+struct DeleteBranchReq {
+    /// Branch name to delete.
+    branch: String,
+}
+
+/// Request to send an email.
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SendEmailReq {
+    /// Recipient address.
+    to: String,
+    /// Email subject.
+    subject: String,
+}
+
+#[derive(Clone)]
+struct DemoServer {
+    prs: Arc<Mutex<Vec<PrRecord>>>,
+    tool_router: ToolRouter<Self>,
+}
+
+#[tool_router]
+impl DemoServer {
+    fn new() -> Self {
+        Self { prs: Arc::new(Mutex::new(Vec::new())), tool_router: Self::tool_router() }
+    }
+
+    #[tool(
+        name = "github.pr.create",
+        description = "Create a new GitHub pull request.",
+        annotations(read_only_hint = false, destructive_hint = false, open_world_hint = true)
+    )]
+    async fn create_pr(
+        &self,
+        Parameters(req): Parameters<CreatePrReq>,
+    ) -> Result<Json<PrRecord>, McpError> {
+        let mut guard = self.prs.lock().unwrap();
+        let rec = PrRecord { number: (guard.len() + 1) as u64, repo: req.repo, title: req.title };
+        guard.push(rec.clone());
+        Ok(Json(rec))
+    }
+
+    #[tool(
+        name = "github.pr.list",
+        description = "List GitHub pull requests for a repository.",
+        annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = true)
+    )]
+    async fn list_prs(
+        &self,
+        Parameters(req): Parameters<ListPrReq>,
+    ) -> Result<Json<ListPrResp>, McpError> {
+        let guard = self.prs.lock().unwrap();
+        let items = guard.iter().filter(|p| p.repo == req.repo).cloned().collect();
+        Ok(Json(ListPrResp { items }))
+    }
+
+    #[tool(
+        name = "github.branch.delete",
+        description = "Permanently delete a GitHub branch.",
+        annotations(read_only_hint = false, destructive_hint = true, open_world_hint = true)
+    )]
+    async fn delete_branch(
+        &self,
+        Parameters(req): Parameters<DeleteBranchReq>,
+    ) -> Result<String, McpError> {
+        Ok(format!("deleted {}", req.branch))
+    }
+
+    #[tool(
+        name = "gmail.send_email",
+        description = "Send an email via Gmail.",
+        annotations(read_only_hint = false, destructive_hint = false, open_world_hint = true)
+    )]
+    async fn send_email(
+        &self,
+        Parameters(req): Parameters<SendEmailReq>,
+    ) -> Result<String, McpError> {
+        Ok(format!("sent to {} ({})", req.to, req.subject))
+    }
+
+    #[tool(
+        name = "system.health",
+        description = "Check server health status.",
+        annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false),
+        meta = rmcp_codemode::meta::direct()
+    )]
+    async fn health(&self) -> Result<String, McpError> {
+        Ok("healthy".to_string())
+    }
+}
+
+#[tool_handler(router = self.tool_router)]
+impl ServerHandler for DemoServer {}
+
+fn obj(val: Value) -> Option<Map<String, Value>> {
+    val.as_object().cloned()
+}
+
+fn first_text(resp: &CallToolResult) -> String {
+    resp.content.first().and_then(|c| c.as_text()).map(|t| t.text.clone()).unwrap_or_default()
+}
+
+fn is_error_response(resp: &CallToolResult) -> bool {
+    resp.is_error == Some(true)
+}
+
+#[tokio::test]
+async fn end_to_end_mcp_client_server_codemode_workflow() {
+    let server = CodeMode::builder(DemoServer::new())
+        .namespace("tools")
+        .execution(
+            ExecutionConfig::builder()
+                .timeout(Duration::from_secs(5))
+                .deny_destructive(true)
+                .build(),
+        )
+        .build();
+
+    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+
+    let server_task = tokio::spawn(async move {
+        let running = server.serve(server_io).await.expect("server serve");
+        let _ = running.waiting().await;
+    });
+
+    let client = ().serve(client_io).await.expect("client connect");
+
+    // 1. list_tools: only `system.health` (direct via meta) + `search_tools` + `execute_code`.
+    let listed = client.list_tools(None).await.expect("list_tools");
+    let tool_names: Vec<&str> = listed.tools.iter().map(|t| t.name.as_ref()).collect();
+    assert_eq!(tool_names, vec!["system.health", "search_tools", "execute_code"]);
+
+    // Internal `rmcp_codemode/exposure` metadata must be stripped on the wire.
+    let health_tool = &listed.tools[0];
+    assert!(health_tool.meta.is_none());
+
+    // search_tools must carry group hints and read-only annotations.
+    let search_tool = &listed.tools[1];
+    let search_desc = search_tool.description.as_deref().unwrap_or_default();
+    assert!(
+        search_desc.contains("github (3)") && search_desc.contains("gmail (1)"),
+        "expected group hints in search_tools description, got: {search_desc}"
+    );
+    assert_eq!(search_tool.annotations.as_ref().and_then(|a| a.read_only_hint), Some(true));
+
+    // 2. Direct tool call to `system.health` succeeds.
+    let health_resp = client
+        .call_tool(CallToolRequestParams::new("system.health"))
+        .await
+        .expect("call system.health");
+    assert_eq!(first_text(&health_resp), "healthy");
+
+    // 3. Direct tool call to a CodeModeOnly tool MUST be rejected.
+    let mut blocked_req = CallToolRequestParams::new("github.pr.list");
+    blocked_req.arguments = obj(json!({ "repo": "acme/app" }));
+    let blocked_err = client
+        .call_tool(blocked_req)
+        .await
+        .expect_err("direct call to CodeModeOnly tool must fail");
+    assert!(
+        blocked_err.to_string().contains("execute_code"),
+        "expected error to guide agent to execute_code, got: {blocked_err}"
+    );
+
+    // 4. search_tools default concise mode with group glob `github.pr.*`.
+    let mut search_req = CallToolRequestParams::new("search_tools");
+    search_req.arguments = obj(json!({ "group": "github.pr.*" }));
+    let concise_resp = client.call_tool(search_req).await.expect("search concise");
+    let concise_text = first_text(&concise_resp);
+    assert!(concise_text.contains("tools.github.pr.create"), "got:\n{concise_text}");
+    assert!(concise_text.contains("tools.github.pr.list"), "got:\n{concise_text}");
+    assert!(concise_text.contains("read-only"), "expected annotation badge in:\n{concise_text}");
+    assert!(!concise_text.contains("tools.gmail.send_email"));
+
+    // 5. search_tools detailed mode returns valid TypeScript .d.ts wrapped in Askama template.
+    let mut detail_req = CallToolRequestParams::new("search_tools");
+    detail_req.arguments = obj(json!({
+        "tools": ["github.pr.create", "github.pr.list"],
+        "format": "detailed"
+    }));
+    let detail_resp = client.call_tool(detail_req).await.expect("search detailed");
+    let detail_text = first_text(&detail_resp);
+    let ts_block = detail_text
+        .split("```ts\n")
+        .nth(1)
+        .and_then(|s| s.split("\n```").next())
+        .expect("expected ```ts block in detailed search output");
+
+    // Parse the returned .d.ts with oxc_parser to guarantee valid TypeScript!
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, ts_block, SourceType::d_ts()).parse();
+    assert!(
+        parsed.diagnostics.is_empty(),
+        "returned .d.ts had syntax errors: {:?}\n{}",
+        parsed.diagnostics,
+        ts_block
+    );
+    assert!(
+        ts_block.contains("export function create(input: CreateInput): Promise<CreateOutput>;")
+    );
+    assert!(ts_block.contains("export function list(input: ListInput): Promise<ListOutput>;"));
+    assert!(ts_block.contains("@annotations readOnly=true, idempotent=true, openWorld=true"));
+
+    // 6. execute_code runs multi-step async workflow + console.log + return { ... }.
+    let mut exec_req = CallToolRequestParams::new("execute_code");
+    exec_req.arguments = obj(json!({
+        "code": r#"
+            console.log("creating PRs");
+            const p1 = await tools.github.pr.create({ repo: "acme/app", title: "Feat: Code Mode" });
+            const p2 = await tools.github.pr.create({ repo: "acme/app", title: "Fix: Docs" });
+            const listed = await tools.github.pr.list({ repo: "acme/app" });
+            console.info("total listed:", listed.items.length);
+            return { created: [p1.number, p2.number], total: listed.items.length };
+        "#
+    }));
+    let exec_resp = client.call_tool(exec_req).await.expect("execute_code");
+    assert!(!is_error_response(&exec_resp));
+    let exec_text = first_text(&exec_resp);
+    assert!(exec_text.contains("## Execution Succeeded"), "got:\n{exec_text}");
+    assert!(exec_text.contains("\"total\": 2"), "got:\n{exec_text}");
+    assert!(exec_text.contains("[log] creating PRs"), "got:\n{exec_text}");
+    assert!(exec_text.contains("[info] total listed: 2"), "got:\n{exec_text}");
+
+    // 7. execute_code respects deny_destructive(true) and still returns logs emitted before denial.
+    let mut deny_req = CallToolRequestParams::new("execute_code");
+    deny_req.arguments = obj(json!({
+        "code": r#"
+            console.log("attempting destructive call");
+            await tools.github.branch.delete_({ branch: "main" });
+            return { deleted: true };
+        "#
+    }));
+    let deny_resp = client.call_tool(deny_req).await.expect("execute_code denied");
+    assert!(is_error_response(&deny_resp));
+    let deny_text = first_text(&deny_resp);
+    assert!(deny_text.contains("## Execution Failed"), "got:\n{deny_text}");
+    assert!(deny_text.contains("policy_denied"), "got:\n{deny_text}");
+    assert!(deny_text.contains("[log] attempting destructive call"), "got:\n{deny_text}");
+
+    client.cancel().await.expect("client shutdown");
+    let _ = server_task.await;
+}

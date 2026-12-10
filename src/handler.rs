@@ -1,0 +1,885 @@
+//! Transparent `rmcp::ServerHandler` wrapper (`CodeMode<S>`) and `CodeModeBuilder<S>`.
+
+use std::borrow::Cow;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use rmcp::handler::server::ServerHandler;
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams,
+    CancelledNotificationParam, CompleteRequestParams, CompleteResult, ContentBlock,
+    CustomNotification, CustomRequest, CustomResult, DiscoverResult, ErrorData as McpError,
+    GetPromptRequestParams, GetPromptResponse, GetSkillRequestParams, GetSkillResult,
+    GetTaskParams, GetTaskResult, InitializeRequestParams, InitializeResult, ListPromptsResult,
+    ListResourceTemplatesResult, ListResourcesResult, ListSkillsResult, ListToolsResult,
+    PaginatedRequestParams, ProgressNotificationParam, ProtocolVersion,
+    ReadResourceDirectoryRequestParams, ReadResourceDirectoryResult, ReadResourceRequestParams,
+    ReadResourceResponse, ServerConfig, SubscribeRequestParams, SubscriptionFilter, Tool,
+    UnsubscribeRequestParams, UpdateTaskParams,
+};
+use rmcp::service::{NotificationContext, RequestContext, RoleServer, SubscriptionContext};
+use serde_json::{Map, Value};
+use tokio::sync::RwLock;
+
+use crate::catalog::{Catalog, ValidationReport};
+use crate::config::{
+    CodeModeConfig, CodeModeConfigBuilder, ExecutionConfig, Exposure, MetaToolsConfig,
+    NamespaceStrategy, RenderConfig, SearchConfig,
+};
+use crate::error::{CodeModeError, ExecutionErrorKind};
+#[cfg(feature = "templates")]
+use crate::render::AskamaRenderer;
+use crate::render::OutputRenderer;
+#[cfg(not(feature = "templates"))]
+use crate::render::PlainTextRenderer;
+#[cfg(feature = "search")]
+use crate::render::{ConciseToolView, SearchConciseView, SearchDetailedView};
+#[cfg(feature = "quickjs")]
+use crate::runtime::QuickJsExecutor;
+use crate::runtime::{CodeExecutor, ExecuteCodeParams, ToolInvokeError, ToolInvoker};
+#[cfg(feature = "search")]
+use crate::search::{SearchQuery, SearchToolsParams, ToolSearcher};
+
+/// Transparent [`ServerHandler`] wrapper that enables Code Mode on any `rmcp` server.
+///
+/// By default, all tools from the wrapped server are collapsed behind two meta-tools
+/// (`search_tools` and `execute_code`), while tools annotated with
+/// `meta = rmcp_codemode::meta::direct()` (or overridden via [`CodeModeBuilder`])
+/// remain directly listed and callable.
+pub struct CodeMode<S> {
+    inner: Arc<S>,
+    config: Arc<CodeModeConfig>,
+    catalog: Arc<RwLock<Option<Arc<Catalog>>>>,
+    #[cfg(feature = "search")]
+    custom_searcher: Option<Arc<dyn ToolSearcher>>,
+    executor: Arc<dyn CodeExecutor>,
+    renderer: Arc<dyn OutputRenderer>,
+}
+
+impl<S> Clone for CodeMode<S> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            config: Arc::clone(&self.config),
+            catalog: Arc::clone(&self.catalog),
+            #[cfg(feature = "search")]
+            custom_searcher: self.custom_searcher.clone(),
+            executor: Arc::clone(&self.executor),
+            renderer: Arc::clone(&self.renderer),
+        }
+    }
+}
+
+impl<S: ServerHandler> CodeMode<S> {
+    /// Wraps `inner` with default [`CodeModeConfig`] (all tools default to
+    /// [`Exposure::CODE_MODE_ONLY`], root namespace `"tools"`, delimiter `"."`).
+    #[cfg(feature = "quickjs")]
+    #[must_use]
+    pub fn new(inner: S) -> Self {
+        Self::builder(inner).build()
+    }
+
+    /// Starts a [`CodeModeBuilder`] for customizing exposure, namespace, search,
+    /// execution limits, policy guards, and output rendering.
+    #[must_use]
+    pub fn builder(inner: S) -> CodeModeBuilder<S> {
+        CodeModeBuilder::new(inner)
+    }
+
+    /// Returns a shared reference to the wrapped inner `ServerHandler`.
+    #[must_use]
+    pub fn inner(&self) -> &S {
+        &self.inner
+    }
+
+    /// Returns the active [`CodeModeConfig`].
+    #[must_use]
+    pub fn config(&self) -> &CodeModeConfig {
+        &self.config
+    }
+
+    /// Drops the lazily compiled tool catalog so the next request rebuilds it from
+    /// `inner.list_tools(...)`. Useful for servers whose tool set changes dynamically.
+    pub async fn invalidate_catalog(&self) {
+        let mut guard = self.catalog.write().await;
+        *guard = None;
+    }
+
+    /// Validates raw tools directly (for unit tests without needing a live `RequestContext`).
+    ///
+    /// Checks for identifier collisions, namespace prefix collisions, unreachable exposure
+    /// combinations, invalid root namespaces, and dangling JSON Schema `$ref` pointers.
+    pub fn validate_tools(&self, tools: Vec<Tool>) -> Result<ValidationReport, CodeModeError> {
+        let catalog = Catalog::build(
+            tools,
+            &self.config,
+            #[cfg(feature = "search")]
+            self.custom_searcher.clone(),
+        );
+        if !catalog.validation_errors.is_empty() {
+            return Err(CodeModeError::Validation(catalog.validation_errors));
+        }
+        Ok(catalog.report())
+    }
+
+    /// Compiles and validates the catalog using an existing `RequestContext<RoleServer>`.
+    pub async fn validate_with_context(
+        &self,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ValidationReport, CodeModeError> {
+        let catalog = self.get_or_build_catalog(context).await?;
+        if !catalog.validation_errors.is_empty() {
+            return Err(CodeModeError::Validation(catalog.validation_errors.clone()));
+        }
+        Ok(catalog.report())
+    }
+
+    /// Renders the complete TypeScript `.d.ts` declaration for all `code_mode == true` tools
+    /// given a list of raw tools (handy for snapshot testing in `cargo test`).
+    #[must_use]
+    pub fn render_dts_for_tools(&self, tools: Vec<Tool>) -> String {
+        let catalog = Catalog::build(
+            tools,
+            &self.config,
+            #[cfg(feature = "search")]
+            self.custom_searcher.clone(),
+        );
+        catalog.render_all_dts(&self.config)
+    }
+
+    async fn get_or_build_catalog(
+        &self,
+        context: RequestContext<RoleServer>,
+    ) -> Result<Arc<Catalog>, McpError> {
+        if let Some(existing) = self.catalog.read().await.as_ref() {
+            return Ok(Arc::clone(existing));
+        }
+
+        let listed = self.inner.list_tools(None, context).await?;
+        let built = Arc::new(Catalog::build(
+            listed.tools,
+            &self.config,
+            #[cfg(feature = "search")]
+            self.custom_searcher.clone(),
+        ));
+
+        let mut guard = self.catalog.write().await;
+        let cached = guard.get_or_insert_with(|| Arc::clone(&built));
+        Ok(Arc::clone(cached))
+    }
+
+    #[cfg(feature = "search")]
+    fn handle_search_tools(
+        &self,
+        catalog: &Catalog,
+        arguments: Option<Map<String, Value>>,
+    ) -> Result<CallToolResponse, McpError> {
+        let params: SearchToolsParams = match arguments {
+            Some(map) => serde_json::from_value(Value::Object(map)).map_err(|e| {
+                McpError::invalid_params(format!("invalid search_tools parameters: {e}"), None)
+            })?,
+            None => SearchToolsParams::default(),
+        };
+
+        let format = params.format.unwrap_or(self.config.search.default_format);
+        let outcome = catalog.searcher.search(&SearchQuery {
+            query: params.query,
+            group: params.group,
+            tools: params.tools,
+            limit: params.limit,
+        });
+
+        let available_groups: Vec<String> = catalog.top_level_groups.keys().cloned().collect();
+
+        let rendered_text = match format {
+            crate::config::SearchFormat::Concise => {
+                let matched: Vec<ConciseToolView> = outcome
+                    .hits
+                    .iter()
+                    .filter_map(|hit| {
+                        let entry = catalog.entries.get(&hit.mcp_name)?;
+                        let desc = entry
+                            .tool
+                            .description
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("(no description)")
+                            .replace('\n', " ");
+                        Some(ConciseToolView {
+                            mcp_name: hit.mcp_name.clone(),
+                            js_path: hit.js_path.clone(),
+                            description: desc,
+                            annotation_badges: entry.annotation_badges.clone(),
+                        })
+                    })
+                    .collect();
+
+                let view = SearchConciseView {
+                    group: outcome.resolved_group.clone(),
+                    matched,
+                    total_matched: outcome.total_matched,
+                    not_found: outcome.not_found.clone(),
+                    available_groups,
+                    search_tool_name: self.config.meta_tools.search_tool_name.clone(),
+                    execute_tool_name: self.config.meta_tools.execute_tool_name.clone(),
+                };
+                self.renderer
+                    .render_search_concise(&view)
+                    .map_err(|e| McpError::internal_error(e.to_string(), None))?
+            }
+            crate::config::SearchFormat::Detailed => {
+                let hit_names: Vec<String> =
+                    outcome.hits.iter().map(|h| h.mcp_name.clone()).collect();
+                let dts = if hit_names.is_empty() {
+                    String::new()
+                } else {
+                    catalog.render_dts_for(&hit_names, &self.config)
+                };
+                let view = SearchDetailedView {
+                    matched_count: hit_names.len(),
+                    total_matched: outcome.total_matched,
+                    dts,
+                    not_found: outcome.not_found.clone(),
+                    available_groups,
+                    execute_tool_name: self.config.meta_tools.execute_tool_name.clone(),
+                };
+                self.renderer
+                    .render_search_detailed(&view)
+                    .map_err(|e| McpError::internal_error(e.to_string(), None))?
+            }
+        };
+
+        let mut res = CallToolResult::success(vec![ContentBlock::text(rendered_text)]);
+        if self.config.render.include_structured_search_result {
+            res.structured_content = Some(serde_json::json!({
+                "total_matched": outcome.total_matched,
+                "hits": outcome.hits,
+                "not_found": outcome.not_found,
+                "group": outcome.resolved_group,
+            }));
+        }
+        Ok(res.into())
+    }
+
+    async fn handle_execute_code(
+        &self,
+        catalog: &Catalog,
+        arguments: Option<Map<String, Value>>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        let params: ExecuteCodeParams = match arguments {
+            Some(map) => serde_json::from_value(Value::Object(map)).map_err(|e| {
+                McpError::invalid_params(format!("invalid execute_code parameters: {e}"), None)
+            })?,
+            None => {
+                return Err(McpError::invalid_params(
+                    "execute_code requires a 'code' parameter",
+                    None,
+                ));
+            }
+        };
+
+        let invoker: Arc<dyn ToolInvoker> =
+            Arc::new(ServerHandlerInvoker { inner: Arc::clone(&self.inner), context });
+
+        let output = self
+            .executor
+            .execute(&params.code, &catalog.code_mode_bindings, invoker, &self.config.execution)
+            .await;
+
+        let rendered = self
+            .renderer
+            .render_execute(&output, &self.config.meta_tools.execute_tool_name, &self.config.render)
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+
+        let mut result = if output.ok {
+            CallToolResult::success(vec![ContentBlock::text(rendered)])
+        } else {
+            CallToolResult::error(vec![ContentBlock::text(rendered)])
+        };
+
+        if self.config.render.include_structured_execute_result
+            && let Ok(val) = serde_json::to_value(&output)
+        {
+            result.structured_content = Some(val);
+        }
+
+        Ok(result.into())
+    }
+}
+
+struct ServerHandlerInvoker<S> {
+    inner: Arc<S>,
+    context: RequestContext<RoleServer>,
+}
+
+impl<S: ServerHandler> ToolInvoker for ServerHandlerInvoker<S> {
+    fn invoke<'a>(
+        &'a self,
+        mcp_tool_name: &'a str,
+        arguments: Option<Map<String, Value>>,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, ToolInvokeError>> + Send + 'a>> {
+        let name = mcp_tool_name.to_string();
+        Box::pin(async move {
+            let mut req = CallToolRequestParams::new(name.clone());
+            req.arguments = arguments;
+
+            let resp = self.inner.call_tool(req, self.context.clone()).await.map_err(|e| {
+                ToolInvokeError {
+                    kind: ExecutionErrorKind::ToolError,
+                    message: format!("MCP tool '{name}' failed: {}", e.message),
+                }
+            })?;
+
+            unpack_call_tool_response(&name, resp)
+        })
+    }
+}
+
+fn unpack_call_tool_response(
+    tool_name: &str,
+    resp: CallToolResponse,
+) -> Result<Value, ToolInvokeError> {
+    let result = match resp {
+        CallToolResponse::Complete(r) => r,
+        CallToolResponse::InputRequired(_) => {
+            return Err(ToolInvokeError {
+                kind: ExecutionErrorKind::ToolError,
+                message: format!(
+                    "tool '{tool_name}' requested interactive client input, which is not supported inside execute_code"
+                ),
+            });
+        }
+        CallToolResponse::Task(t) => {
+            return serde_json::to_value(&t).map_err(|e| ToolInvokeError {
+                kind: ExecutionErrorKind::Internal,
+                message: format!("failed to serialize task result: {e}"),
+            });
+        }
+        _ => {
+            return Err(ToolInvokeError {
+                kind: ExecutionErrorKind::ToolError,
+                message: format!("tool '{tool_name}' returned an unsupported response variant"),
+            });
+        }
+    };
+
+    if result.is_error == Some(true) {
+        let err_text = extract_text_from_blocks(&result.content);
+        let msg = if !err_text.is_empty() {
+            err_text
+        } else if let Some(sc) = result.structured_content {
+            sc.to_string()
+        } else {
+            format!("tool '{tool_name}' returned an error")
+        };
+        return Err(ToolInvokeError { kind: ExecutionErrorKind::ToolError, message: msg });
+    }
+
+    if let Some(structured) = result.structured_content {
+        return Ok(structured);
+    }
+
+    if result.content.is_empty() {
+        return Ok(Value::Null);
+    }
+
+    if result.content.len() == 1
+        && let Some(text) = extract_single_text(&result.content[0])
+    {
+        if let Ok(parsed) = serde_json::from_str::<Value>(text) {
+            return Ok(parsed);
+        }
+        return Ok(Value::String(text.to_string()));
+    }
+
+    serde_json::to_value(&result.content).map_err(|e| ToolInvokeError {
+        kind: ExecutionErrorKind::Internal,
+        message: format!("failed to serialize content blocks: {e}"),
+    })
+}
+
+fn extract_single_text(block: &ContentBlock) -> Option<&str> {
+    block.as_text().map(|t| t.text.as_str())
+}
+
+fn extract_text_from_blocks(blocks: &[ContentBlock]) -> String {
+    blocks.iter().filter_map(extract_single_text).collect::<Vec<_>>().join("\n")
+}
+
+/// Fluent builder for constructing a configured [`CodeMode<S>`] wrapper.
+pub struct CodeModeBuilder<S> {
+    inner: S,
+    config: CodeModeConfigBuilder,
+    #[cfg(feature = "search")]
+    custom_searcher: Option<Arc<dyn ToolSearcher>>,
+    executor: Option<Arc<dyn CodeExecutor>>,
+    renderer: Option<Arc<dyn OutputRenderer>>,
+}
+
+impl<S: ServerHandler> CodeModeBuilder<S> {
+    /// Creates a new [`CodeModeBuilder`] wrapping `inner`.
+    #[must_use]
+    pub fn new(inner: S) -> Self {
+        Self {
+            inner,
+            config: CodeModeConfig::builder(),
+            #[cfg(feature = "search")]
+            custom_searcher: None,
+            executor: None,
+            renderer: None,
+        }
+    }
+
+    /// Replaces the entire [`CodeModeConfig`] via a pre-built config.
+    #[must_use]
+    pub fn config(mut self, config: CodeModeConfig) -> Self {
+        let mut b = CodeModeConfig::builder()
+            .namespace(config.namespace)
+            .namespace_strategy(config.namespace_strategy)
+            .default_exposure(config.default_exposure)
+            .meta_tools(config.meta_tools)
+            .search(config.search)
+            .execution(config.execution)
+            .render(config.render);
+        for rule in config.exposure_overrides {
+            b = b.override_exposure(rule.pattern, rule.exposure);
+        }
+        self.config = b;
+        self
+    }
+
+    /// Sets the root JS/TS namespace (default `"tools"`).
+    #[must_use]
+    pub fn namespace(mut self, namespace: impl Into<String>) -> Self {
+        self.config = self.config.namespace(namespace);
+        self
+    }
+
+    /// Sets the [`NamespaceStrategy`] (default `Delimiter(".")`).
+    #[must_use]
+    pub fn namespace_strategy(mut self, strategy: NamespaceStrategy) -> Self {
+        self.config = self.config.namespace_strategy(strategy);
+        self
+    }
+
+    /// Sets the default [`Exposure`] for unannotated tools (default [`Exposure::CODE_MODE_ONLY`]).
+    #[must_use]
+    pub fn default_exposure(mut self, exposure: Exposure) -> Self {
+        self.config = self.config.default_exposure(exposure);
+        self
+    }
+
+    /// Overrides [`Exposure`] for a specific tool name or glob pattern (e.g. `"github.*"`).
+    #[must_use]
+    pub fn override_exposure(mut self, pattern: impl Into<String>, exposure: Exposure) -> Self {
+        self.config = self.config.override_exposure(pattern, exposure);
+        self
+    }
+
+    /// Convenience alias for [`Self::override_exposure`] when matching a group glob.
+    #[must_use]
+    pub fn override_group(self, group_glob: impl Into<String>, exposure: Exposure) -> Self {
+        self.override_exposure(group_glob, exposure)
+    }
+
+    /// Sets the [`MetaToolsConfig`].
+    #[must_use]
+    pub fn meta_tools(mut self, meta_tools: MetaToolsConfig) -> Self {
+        self.config = self.config.meta_tools(meta_tools);
+        self
+    }
+
+    /// Sets the [`SearchConfig`].
+    #[must_use]
+    pub fn search(mut self, search: SearchConfig) -> Self {
+        self.config = self.config.search(search);
+        self
+    }
+
+    /// Sets the [`ExecutionConfig`].
+    #[must_use]
+    pub fn execution(mut self, execution: ExecutionConfig) -> Self {
+        self.config = self.config.execution(execution);
+        self
+    }
+
+    /// Sets the [`RenderConfig`].
+    #[must_use]
+    pub fn render(mut self, render: RenderConfig) -> Self {
+        self.config = self.config.render(render);
+        self
+    }
+
+    /// Supplies a custom [`ToolSearcher`] implementation instead of the built-in BM25F engine.
+    #[cfg(feature = "search")]
+    #[must_use]
+    pub fn searcher(mut self, searcher: Arc<dyn ToolSearcher>) -> Self {
+        self.custom_searcher = Some(searcher);
+        self
+    }
+
+    /// Supplies a custom [`CodeExecutor`] implementation instead of the built-in `rquickjs` runtime.
+    #[must_use]
+    pub fn executor(mut self, executor: Arc<dyn CodeExecutor>) -> Self {
+        self.executor = Some(executor);
+        self
+    }
+
+    /// Supplies a custom [`OutputRenderer`] implementation instead of the built-in Askama templates.
+    #[must_use]
+    pub fn renderer(mut self, renderer: Arc<dyn OutputRenderer>) -> Self {
+        self.renderer = Some(renderer);
+        self
+    }
+
+    /// Builds the [`CodeMode<S>`] wrapper.
+    ///
+    /// When the `quickjs` feature is disabled, a custom [`CodeExecutor`] must be supplied via
+    /// [`Self::executor`], otherwise this method panics.
+    #[must_use]
+    pub fn build(self) -> CodeMode<S> {
+        let executor: Arc<dyn CodeExecutor> = match self.executor {
+            Some(exec) => exec,
+            None => {
+                #[cfg(feature = "quickjs")]
+                {
+                    Arc::new(QuickJsExecutor::new())
+                }
+                #[cfg(not(feature = "quickjs"))]
+                {
+                    panic!(
+                        "rmcp-codemode built without the `quickjs` feature requires calling `.executor(...)`"
+                    );
+                }
+            }
+        };
+
+        let renderer: Arc<dyn OutputRenderer> = match self.renderer {
+            Some(r) => r,
+            None => {
+                #[cfg(feature = "templates")]
+                {
+                    Arc::new(AskamaRenderer)
+                }
+                #[cfg(not(feature = "templates"))]
+                {
+                    Arc::new(PlainTextRenderer)
+                }
+            }
+        };
+
+        CodeMode {
+            inner: Arc::new(self.inner),
+            config: Arc::new(self.config.build()),
+            catalog: Arc::new(RwLock::new(None)),
+            #[cfg(feature = "search")]
+            custom_searcher: self.custom_searcher,
+            executor,
+            renderer,
+        }
+    }
+}
+
+impl<S: ServerHandler> ServerHandler for CodeMode<S> {
+    fn get_info(&self) -> ServerConfig {
+        let mut info = self.inner.get_info();
+        if info.capabilities.tools.is_none() {
+            info.capabilities.tools = Some(Default::default());
+        }
+        if self.config.meta_tools.append_server_instructions {
+            let note = format!(
+                "Code Mode is enabled. Use `{search}` to discover tools (supports keyword search and group globs like \"github.pr.*\"; pass format: \"detailed\" for full TypeScript declarations) and `{exec}` to run JavaScript calling `await {ns}.<group>.<tool>(args)` with `return {{ ... }}`.",
+                search = self.config.meta_tools.search_tool_name,
+                exec = self.config.meta_tools.execute_tool_name,
+                ns = self.config.namespace,
+            );
+            info.instructions = Some(match info.instructions {
+                Some(existing) if !existing.trim().is_empty() => format!("{existing}\n\n{note}"),
+                _ => note,
+            });
+        }
+        info
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, McpError> {
+        let catalog = self.get_or_build_catalog(context).await?;
+        let mut tools = catalog.direct_tools.clone();
+        #[cfg(feature = "search")]
+        tools.push(catalog.search_meta_tool.clone());
+        tools.push(catalog.execute_meta_tool.clone());
+        Ok(ListToolsResult::with_all_items(tools))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        let catalog = self.get_or_build_catalog(context.clone()).await?;
+        let name = request.name.as_ref();
+
+        #[cfg(feature = "search")]
+        if name == self.config.meta_tools.search_tool_name {
+            return self.handle_search_tools(&catalog, request.arguments);
+        }
+
+        if name == self.config.meta_tools.execute_tool_name {
+            return self.handle_execute_code(&catalog, request.arguments, context).await;
+        }
+
+        if let Some(entry) = catalog.entries.get(name) {
+            if !entry.exposure.direct {
+                return Err(McpError::invalid_params(
+                    format!(
+                        "Tool '{name}' is not directly exposed. Discover it with '{}' and invoke it via '{}'.",
+                        self.config.meta_tools.search_tool_name,
+                        self.config.meta_tools.execute_tool_name,
+                    ),
+                    None,
+                ));
+            }
+            return self.inner.call_tool(request, context).await;
+        }
+
+        self.inner.call_tool(request, context).await
+    }
+
+    fn get_tool(&self, name: &str) -> Option<Tool> {
+        if let Ok(guard) = self.catalog.try_read()
+            && let Some(cat) = guard.as_ref()
+        {
+            #[cfg(feature = "search")]
+            if name == self.config.meta_tools.search_tool_name {
+                return Some(cat.search_meta_tool.clone());
+            }
+            if name == self.config.meta_tools.execute_tool_name {
+                return Some(cat.execute_meta_tool.clone());
+            }
+            return cat.direct_tools.iter().find(|t| t.name.as_ref() == name).cloned();
+        }
+        self.inner.get_tool(name)
+    }
+
+    fn ping(
+        &self,
+        context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<(), McpError>> + Send + '_ {
+        self.inner.ping(context)
+    }
+
+    fn initialize(
+        &self,
+        request: InitializeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<InitializeResult, McpError>> + Send + '_ {
+        self.inner.initialize(request, context)
+    }
+
+    fn negotiate_initialize(
+        &self,
+        request: &InitializeRequestParams,
+    ) -> Result<InitializeResult, McpError> {
+        self.inner.negotiate_initialize(request)
+    }
+
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        self.inner.supported_protocol_versions()
+    }
+
+    fn discover(
+        &self,
+        context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<DiscoverResult, McpError>> + Send + '_ {
+        self.inner.discover(context)
+    }
+
+    fn complete(
+        &self,
+        request: CompleteRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<CompleteResult, McpError>> + Send + '_ {
+        self.inner.complete(request, context)
+    }
+
+    #[allow(deprecated)]
+    fn set_level(
+        &self,
+        request: rmcp::model::SetLevelRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<(), McpError>> + Send + '_ {
+        self.inner.set_level(request, context)
+    }
+
+    fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<GetPromptResponse, McpError>> + Send + '_ {
+        self.inner.get_prompt(request, context)
+    }
+
+    fn list_prompts(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<ListPromptsResult, McpError>> + Send + '_ {
+        self.inner.list_prompts(request, context)
+    }
+
+    fn list_resources(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<ListResourcesResult, McpError>> + Send + '_ {
+        self.inner.list_resources(request, context)
+    }
+
+    fn list_resource_templates(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<ListResourceTemplatesResult, McpError>> + Send + '_ {
+        self.inner.list_resource_templates(request, context)
+    }
+
+    fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<ReadResourceResponse, McpError>> + Send + '_ {
+        self.inner.read_resource(request, context)
+    }
+
+    fn accepted_subscription_filter(
+        &self,
+        requested: &SubscriptionFilter,
+    ) -> Option<SubscriptionFilter> {
+        self.inner.accepted_subscription_filter(requested)
+    }
+
+    fn listen(
+        &self,
+        context: SubscriptionContext,
+    ) -> impl Future<Output = Result<(), McpError>> + Send + '_ {
+        self.inner.listen(context)
+    }
+
+    #[allow(deprecated)]
+    fn subscribe(
+        &self,
+        request: SubscribeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<(), McpError>> + Send + '_ {
+        self.inner.subscribe(request, context)
+    }
+
+    #[allow(deprecated)]
+    fn unsubscribe(
+        &self,
+        request: UnsubscribeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<(), McpError>> + Send + '_ {
+        self.inner.unsubscribe(request, context)
+    }
+
+    fn on_custom_request(
+        &self,
+        request: CustomRequest,
+        context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<CustomResult, McpError>> + Send + '_ {
+        self.inner.on_custom_request(request, context)
+    }
+
+    fn on_cancelled(
+        &self,
+        notification: CancelledNotificationParam,
+        context: NotificationContext<RoleServer>,
+    ) -> impl Future<Output = ()> + Send + '_ {
+        self.inner.on_cancelled(notification, context)
+    }
+
+    fn on_progress(
+        &self,
+        notification: ProgressNotificationParam,
+        context: NotificationContext<RoleServer>,
+    ) -> impl Future<Output = ()> + Send + '_ {
+        self.inner.on_progress(notification, context)
+    }
+
+    fn on_initialized(
+        &self,
+        context: NotificationContext<RoleServer>,
+    ) -> impl Future<Output = ()> + Send + '_ {
+        self.inner.on_initialized(context)
+    }
+
+    fn on_roots_list_changed(
+        &self,
+        context: NotificationContext<RoleServer>,
+    ) -> impl Future<Output = ()> + Send + '_ {
+        self.inner.on_roots_list_changed(context)
+    }
+
+    fn on_custom_notification(
+        &self,
+        notification: CustomNotification,
+        context: NotificationContext<RoleServer>,
+    ) -> impl Future<Output = ()> + Send + '_ {
+        self.inner.on_custom_notification(notification, context)
+    }
+
+    fn get_task(
+        &self,
+        request: GetTaskParams,
+        context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<GetTaskResult, McpError>> + Send + '_ {
+        self.inner.get_task(request, context)
+    }
+
+    fn update_task(
+        &self,
+        request: UpdateTaskParams,
+        context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<(), McpError>> + Send + '_ {
+        self.inner.update_task(request, context)
+    }
+
+    fn cancel_task(
+        &self,
+        request: CancelTaskParams,
+        context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<(), McpError>> + Send + '_ {
+        self.inner.cancel_task(request, context)
+    }
+
+    fn list_skills(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<ListSkillsResult, McpError>> + Send + '_ {
+        self.inner.list_skills(request, context)
+    }
+
+    fn get_skill(
+        &self,
+        request: GetSkillRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<GetSkillResult, McpError>> + Send + '_ {
+        self.inner.get_skill(request, context)
+    }
+
+    fn read_resource_directory(
+        &self,
+        request: ReadResourceDirectoryRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<ReadResourceDirectoryResult, McpError>> + Send + '_ {
+        self.inner.read_resource_directory(request, context)
+    }
+}
