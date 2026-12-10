@@ -147,6 +147,14 @@ Internal `rmcp_codemode/exposure` metadata is stripped automatically before `too
 3. **Execute**:
    `execute_code({ code: "const pr = await tools.github.pr.create({ repo: 'acme/app', title: 'Hi' }); console.log('created', pr.number); return { pr };" })` runs in an isolated QuickJS runtime and returns the JSON result together with captured `console.*` logs.
 
+### Operational semantics
+
+- Keyword queries use OR matching with BM25F relevance ranking; there is no minimum-score threshold. Omitting `query` (or passing `"*"`) browses the selected group, while `tools: [...]` bypasses ranking for exact lookup.
+- The default `CatalogScope::Global` is a snapshot. Call `invalidate_catalog()` after dynamic tool changes, or use `PerRequest`/`Keyed` for dynamic or tenant-specific catalogs.
+- Catalog validation is an explicit preflight step through `validate_tools`/`validate_with_context`; serving does not automatically reject collisions, dangling schema references, or invalid exposure combinations.
+- `RenderConfig::max_result_bytes` limits only the result JSON rendered into text. Structured execute results intentionally contain the full `ExecuteOutput`, and console logs/errors have separate or no such budget.
+- A custom `CodeExecutor` receives an unrestricted `ToolInvoker`; it must enforce the binding allowlist, policies, limits, cancellation, and output bounds itself.
+
 ## Feature Flags
 
 | Feature | Default | Description |
