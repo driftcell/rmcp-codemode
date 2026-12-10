@@ -1,7 +1,7 @@
 //! Transparent `rmcp::ServerHandler` wrapper (`CodeMode<S>`) and `CodeModeBuilder<S>`.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -806,7 +806,23 @@ impl<S: ServerHandler> ServerHandler for CodeMode<S> {
             }
             return cat.direct_tools.iter().find(|t| t.name.as_ref() == name).cloned();
         }
-        self.inner.get_tool(name)
+
+        // The synchronous trait method has no RequestContext, so request-scoped catalogs
+        // cannot be rebuilt here. Use the same context-free exposure policy instead.
+        #[cfg(feature = "search")]
+        if name == self.config.meta_tools.search_tool_name {
+            return Some(crate::catalog::build_search_meta_tool(&self.config, &BTreeMap::new()));
+        }
+        if name == self.config.meta_tools.execute_tool_name {
+            return Some(crate::catalog::build_execute_meta_tool(&self.config, &[]));
+        }
+
+        let tool = self.inner.get_tool(name)?;
+        if crate::catalog::resolve_exposure(&tool, &self.config, self.config.delimiter()).direct {
+            Some(crate::meta::strip_internal_meta(&tool))
+        } else {
+            None
+        }
     }
 
     fn ping(

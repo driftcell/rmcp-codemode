@@ -91,6 +91,11 @@ pub type CatalogKeyExtractor =
 /// For multi-tenant Streamable HTTP servers where `inner.list_tools()` filters tools per
 /// caller (e.g. via `Authorization` or `Mcp-Session-Id` in `RequestContext::extensions`),
 /// use [`CatalogScope::PerRequest`] or [`CatalogScope::Keyed`].
+///
+/// `ServerHandler::get_tool` is synchronous and has no request context. For
+/// `PerRequest` and `Keyed`, it reports the context-free exposure policy—the
+/// meta-tools plus tools whose resolved exposure is `direct`—rather than a
+/// tenant's exact `list_tools` set.
 #[derive(Clone, Default)]
 pub enum CatalogScope {
     /// Single process-wide cached catalog shared across all requests (default).
@@ -101,7 +106,7 @@ pub enum CatalogScope {
     /// Cache compiled catalogs keyed by an extractor closure (e.g. tenant or session ID).
     ///
     /// When `extractor` returns `None`, the catalog is built for that request without caching.
-    /// `max_entries` bounds the in-memory cache size (default `128`).
+    /// `max_entries` bounds the in-memory cache size; zero is treated as one.
     Keyed {
         /// Closure extracting a cache key from the incoming `RequestContext`.
         extractor: CatalogKeyExtractor,
