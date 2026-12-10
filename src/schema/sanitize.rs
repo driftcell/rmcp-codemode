@@ -89,7 +89,11 @@ const RESERVED_WORDS: &[&str] = &[
     "yield",
 ];
 
-/// Returns `true` if `ident` is a valid, non-reserved JS/TS identifier.
+/// Returns whether `ident` is an ASCII, non-reserved JavaScript/TypeScript identifier.
+///
+/// The first character must be an ASCII letter, `_`, or `$`; remaining characters may also be
+/// ASCII digits. Valid Unicode identifiers outside ASCII are intentionally rejected so generated
+/// paths have one consistent sanitization rule.
 #[must_use]
 pub fn is_valid_js_identifier(ident: &str) -> bool {
     let mut chars = ident.chars();
@@ -111,13 +115,20 @@ pub fn is_reserved_word(word: &str) -> bool {
     RESERVED_WORDS.binary_search(&word).is_ok()
 }
 
-/// Sanitizes an arbitrary segment (namespace name or function name) into a safe,
-/// deterministic JS/TS identifier.
+/// Sanitizes an arbitrary namespace or function segment into a deterministic JS/TS identifier.
 ///
-/// - Replaces any character outside `[a-zA-Z0-9_$]` with `_`.
-/// - Prepends `_` if the segment starts with an ASCII digit.
-/// - Appends `_` if the segment collides with a JS/TS reserved keyword or prototype key
-///   (`__proto__`, `constructor`, `prototype`).
+/// - Replaces characters outside `[a-zA-Z0-9_$]` with `_` and prefixes a leading ASCII digit.
+/// - Maps an empty segment to `_tool`.
+/// - Appends `_` to reserved keywords and prototype hazards (`__proto__`, `constructor`,
+///   `prototype`).
+///
+/// ```rust
+/// use rmcp_codemode::sanitize_identifier;
+///
+/// assert_eq!(sanitize_identifier("create-pr"), "create_pr");
+/// assert_eq!(sanitize_identifier("123list"), "_123list");
+/// assert_eq!(sanitize_identifier("class"), "class_");
+/// ```
 #[must_use]
 pub fn sanitize_identifier(raw: &str) -> String {
     if raw.is_empty() {
@@ -147,8 +158,17 @@ pub fn sanitize_identifier(raw: &str) -> String {
     out
 }
 
-/// Converts a raw name (snake_case, kebab-case, dot-separated, camelCase) into a safe PascalCase
-/// TypeScript type identifier (e.g. `"create-pr"` -> `"CreatePr"`).
+/// Converts a raw name into a safe PascalCase TypeScript type identifier.
+///
+/// Non-ASCII-alphanumeric characters start a new word. Empty input becomes `Anonymous`; a leading
+/// digit is prefixed with `_`, and reserved results receive a trailing `_`.
+///
+/// ```rust
+/// use rmcp_codemode::schema::to_pascal_case;
+///
+/// assert_eq!(to_pascal_case("create-pr_request"), "CreatePrRequest");
+/// assert_eq!(to_pascal_case(""), "Anonymous");
+/// ```
 #[must_use]
 pub fn to_pascal_case(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 4);

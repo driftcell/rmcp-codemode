@@ -10,12 +10,16 @@ use serde_json::Value;
 use crate::config::NamespaceStrategy;
 use crate::schema::sanitize::{format_ts_property_key, sanitize_identifier, to_pascal_case};
 
-/// Options controlling `.d.ts` generation.
+/// Options controlling namespace layout in generated declarations.
+///
+/// The default root is `tools` and the default strategy splits MCP names on `.`. Thus
+/// `github.pr.list` becomes `tools.github.pr.list`. The root and path segments are sanitized;
+/// use catalog validation when collisions should be reported rather than merely rendered.
 #[derive(Debug, Clone)]
 pub struct TsGenOptions {
-    /// Root namespace name (e.g. `"tools"`).
+    /// Root declaration namespace, sanitized with [`sanitize_identifier`]. Defaults to `"tools"`.
     pub root_namespace: String,
-    /// Namespace splitting strategy.
+    /// Strategy for turning an MCP name into groups and a function name. Defaults to dot splitting.
     pub namespace_strategy: NamespaceStrategy,
 }
 
@@ -28,7 +32,16 @@ impl Default for TsGenOptions {
     }
 }
 
-/// Generates a complete `declare namespace <root> { ... }` `.d.ts` string for the given tools.
+/// Generates a complete `declare namespace <root> { ... }` string for `tools`.
+///
+/// Tool namespaces, function names, and generated types are deterministically ordered. Functions
+/// return `Promise<T>` because the declarations describe asynchronous MCP calls. Empty input
+/// objects omit the argument; absent outputs use `unknown`. See the [module guide](crate::schema)
+/// for a runnable example and schema conversion details.
+///
+/// This function renders declarations but does not reject collisions or dangling references.
+/// Use [`find_dangling_refs`] or [`CodeMode::validate_tools`](crate::CodeMode::validate_tools)
+/// when invalid declarations should be diagnosed explicitly.
 #[must_use]
 pub fn generate_dts(tools: &[&Tool], options: &TsGenOptions) -> String {
     let mut root = NamespaceNode::default();
@@ -56,7 +69,12 @@ pub fn generate_dts(tools: &[&Tool], options: &TsGenOptions) -> String {
     out
 }
 
-/// Validates that all `$ref` pointers inside `schema` resolve to local `$defs` or `definitions`.
+/// Returns sorted, deduplicated `$ref` strings that do not resolve locally.
+///
+/// Only `#/$defs/...` and `#/definitions/...` pointers can resolve. External URLs and other
+/// reference forms are returned as dangling because this generator does not fetch external
+/// schemas. An empty vector means every reference in this schema resolves locally; it does not
+/// validate the rest of the JSON Schema.
 #[must_use]
 pub fn find_dangling_refs(schema: &JsonObject) -> Vec<String> {
     let defs = collect_defs(schema);
@@ -550,8 +568,10 @@ fn build_tool_jsdoc(tool: &Tool, sanitized_fn: &str) -> String {
     lines.join("\n")
 }
 
-/// Formats the read-only, destructive, idempotent, and open-world hints as `key=value` pairs.
-/// Other annotation fields, including `title`, are intentionally omitted.
+/// Formats annotation hints as `key=value` JSDoc pairs.
+///
+/// Includes `readOnly`, `destructive`, `idempotent`, and `openWorld` when each is present, keeping
+/// explicit `false` values. Other fields, including `title`, are omitted.
 #[must_use]
 pub fn format_annotation_pairs(ann: &ToolAnnotations) -> Vec<String> {
     let mut out = Vec::new();
@@ -570,8 +590,20 @@ pub fn format_annotation_pairs(ann: &ToolAnnotations) -> Vec<String> {
     out
 }
 
-/// Formats non-`None` boolean hints of [`ToolAnnotations`] as short human/agent badges
-/// for `concise` search listings (e.g. `["read-only", "idempotent"]`).
+/// Formats concise human/agent annotation badges.
+///
+/// `read-only`, `destructive`, and `idempotent` are emitted only for explicit `true` hints.
+/// `open-world` and `closed-world` are emitted for explicit `true` and `false` respectively.
+///
+/// ```rust
+/// use rmcp::model::ToolAnnotations;
+/// use rmcp_codemode::schema::format_annotation_badges;
+///
+/// let mut annotations = ToolAnnotations::new();
+/// annotations.read_only_hint = Some(true);
+/// annotations.idempotent_hint = Some(true);
+/// assert_eq!(format_annotation_badges(&annotations), ["read-only", "idempotent"]);
+/// ```
 #[must_use]
 pub fn format_annotation_badges(ann: &ToolAnnotations) -> Vec<String> {
     let mut out = Vec::new();

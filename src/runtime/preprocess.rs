@@ -1,17 +1,33 @@
-//! Zero-dependency Markdown code-fence and TypeScript type-annotation stripper.
+//! Best-effort Markdown fence removal and TypeScript type-syntax erasure.
 //!
-//! When LLMs see TypeScript `.d.ts` declarations from `search_tools(format: "detailed")`,
-//! they frequently emit TypeScript annotations (`const x: Foo = ...`, `res as any`,
-//! `item!.id`, `interface Local { ... }`, `type Alias = ...`, or Markdown code fences
-//! like ```` ```ts ... ``` ````). Because QuickJS evaluates pure JavaScript, this
-//! preprocessor erases common TypeScript type syntax while preserving exact line numbers
-//! so stack traces remain aligned with the original script.
+//! Agents often answer detailed `.d.ts` discovery with TypeScript rather than plain JavaScript.
+//! [`preprocess_code`] lets the QuickJS backend accept common erasable annotations without a
+//! compiler dependency. It understands strings, template literals, comments, and regular
+//! expressions well enough to avoid rewriting their contents, and preserves line numbers while
+//! erasing types.
+//!
+//! This is **not a TypeScript parser or transpiler**. It handles common type annotations,
+//! `as`/`satisfies`, interfaces, type aliases, and non-null assertions, but it does not implement
+//! enums, namespaces, parameter properties, JSX, or other syntax that requires code generation.
+//! Validate and execute the resulting JavaScript in the target runtime.
+//!
+//! ```rust
+//! use rmcp_codemode::preprocess_code;
+//!
+//! let source = "```ts\nconst answer: number = 42;\nreturn answer;\n```";
+//! let processed = preprocess_code(source, true);
+//! assert!(!processed.contains("```"));
+//! assert!(!processed.contains(": number"));
+//! assert_eq!(processed.lines().count(), 2);
+//! ```
 
-/// Preprocesses agent-supplied code before QuickJS evaluation.
+/// Preprocesses agent-supplied code before JavaScript evaluation.
 ///
-/// Always strips a single outer Markdown fenced code block (` ```ts ... ``` `).
-/// When `strip_ts` is `true`, also erases common TypeScript type-only syntax while
-/// preserving newlines so line numbers stay accurate.
+/// Always strips a single outer Markdown fenced code block (` ```ts ... ``` `). When `strip_ts`
+/// is `true`, also erases common TypeScript type-only syntax while preserving newlines so line
+/// numbers stay accurate. Set it to `false` to perform fence removal only.
+///
+/// See the [module limitations](self) before relying on this as a TypeScript transform.
 #[must_use]
 pub fn preprocess_code(input: &str, strip_ts: bool) -> String {
     let unfenced = strip_markdown_fence(input);
@@ -21,7 +37,18 @@ pub fn preprocess_code(input: &str, strip_ts: bool) -> String {
     strip_typescript_syntax(unfenced)
 }
 
-/// Strips a single outer Markdown code fence (e.g. `` ```js\n...\n``` ``) if present.
+/// Strips one outer Markdown code fence (for example, `` ```js\n...\n``` ``) if present.
+///
+/// The language tag may be empty or contain ASCII alphanumerics, `_`, and `-`. An opening fence
+/// without a closing fence is returned unchanged. When a valid fence is removed, surrounding
+/// whitespace outside the fence is trimmed; otherwise the original slice is returned exactly.
+///
+/// ```rust
+/// use rmcp_codemode::strip_markdown_fence;
+///
+/// assert_eq!(strip_markdown_fence("```js\nreturn 1;\n```"), "return 1;");
+/// assert_eq!(strip_markdown_fence("return 1;"), "return 1;");
+/// ```
 #[must_use]
 pub fn strip_markdown_fence(input: &str) -> &str {
     let trimmed = input.trim();

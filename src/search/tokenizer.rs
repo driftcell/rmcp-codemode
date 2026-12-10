@@ -1,4 +1,8 @@
-//! Unicode-aware tokenizer with identifier splitting, CJK bigrams, and stop-word filtering.
+//! Unicode-aware tokenization for tool names, descriptions, and JSON Schema text.
+//!
+//! [`Tokenizer`] is available with `search`. It normalizes Latin and other alphabetic text
+//! separately from Han/Kana/Hangul runs, allowing optional Jieba support without changing the
+//! general identifier pipeline.
 
 use std::collections::HashSet;
 
@@ -29,6 +33,26 @@ const SINGULAR_EXCEPTIONS: &[&str] = &[
 ];
 
 /// Tokenizer tailored for MCP tool names, descriptions, and JSON Schema fields.
+///
+/// Alphabetic/numeric runs receive NFKD normalization, combining-mark removal, lowercasing,
+/// camel/Pascal/acronym and letter-number boundary splitting, and conservative English plural
+/// normalization. Technical terms such as `status`, `postgres`, `redis`, and `kubernetes` are not
+/// blindly singularized.
+///
+/// Without `search-zh`, Han, Kana, and Hangul runs use overlapping bigrams. With `search-zh`, Han
+/// uses Jieba while Kana/Hangul retain bigrams. Indexing uses Jieba search mode and querying uses
+/// precise mode, so [`tokenize_index`](Self::tokenize_index) and
+/// [`tokenize_query`](Self::tokenize_query) are intentionally different.
+///
+/// ```rust
+/// use rmcp_codemode::{DEFAULT_STOP_WORDS, Tokenizer};
+///
+/// let tokenizer = Tokenizer::new(DEFAULT_STOP_WORDS.iter().copied());
+/// assert_eq!(
+///     tokenizer.tokenize_query("Café createPullRequests for issues"),
+///     ["cafe", "create", "pull", "request", "issue"],
+/// );
+/// ```
 #[derive(Debug, Clone)]
 pub struct Tokenizer {
     stop_words: HashSet<String>,
@@ -45,7 +69,11 @@ enum TokenizeTarget {
 }
 
 impl Tokenizer {
-    /// Builds a [`Tokenizer`] with the given stop-word list.
+    /// Builds a tokenizer with a replacement general stop-word list.
+    ///
+    /// Entries receive NFKD and lowercase normalization. Tokens additionally undergo identifier
+    /// splitting and plural normalization, so custom stop words should use their normalized,
+    /// singular form. Prefer [`Tokenizer::from_config`] when Chinese settings must also apply.
     #[must_use]
     pub fn new<I, S>(stop_words: I) -> Self
     where
@@ -69,7 +97,10 @@ impl Tokenizer {
 
     /// Builds a tokenizer from the complete search configuration.
     ///
-    /// Chinese stop words and domain terms are used only when `search-zh` is enabled.
+    /// General stop words always apply. Chinese stop words and domain terms are used only with
+    /// `search-zh`; without that feature those configuration fields are inert. Custom Jieba
+    /// dictionaries are shared through the bounded process-wide cache described in the
+    /// [`search` module](crate::search#chinese-and-unicode-text).
     #[must_use]
     pub fn from_config(config: &SearchConfig) -> Self {
         let tokenizer = Self::new(config.stop_words.iter().cloned());
@@ -88,22 +119,24 @@ impl Tokenizer {
         tokenizer
     }
 
-    /// Tokenizes a query. This is the query-mode counterpart of [`Tokenizer::tokenize_index`].
+    /// Tokenizes query text. This is an alias for [`Tokenizer::tokenize_query`].
     #[must_use]
     pub fn tokenize(&self, text: &str) -> Vec<String> {
         self.tokenize_query(text)
     }
 
-    /// Tokenizes document text, using Jieba search mode when `search-zh` is enabled.
+    /// Tokenizes document text, using Jieba search mode with `search-zh`.
+    ///
+    /// Search mode may emit additional sub-words to improve recall; use query mode for user input.
     #[must_use]
     pub fn tokenize_index(&self, text: &str) -> Vec<String> {
         self.tokenize_for(text, TokenizeTarget::Index)
     }
 
-    /// Tokenizes query text, using precise Jieba segmentation when `search-zh` is enabled.
+    /// Tokenizes query text, using precise Jieba segmentation with `search-zh`.
     ///
     /// Unicode input uses lowercase plus NFKD diacritic removal. Without `search-zh`, Han,
-    /// Kana, and Hangul text uses the existing bigram fallback.
+    /// Kana, and Hangul text uses the bigram fallback.
     #[must_use]
     pub fn tokenize_query(&self, text: &str) -> Vec<String> {
         self.tokenize_for(text, TokenizeTarget::Query)

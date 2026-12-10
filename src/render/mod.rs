@@ -1,8 +1,39 @@
-//! Output rendering abstractions for `search_tools` and `execute_code`.
+//! Agent-facing text rendering for search and execution results.
 //!
-//! By default (when the `templates` feature is enabled), [`AskamaRenderer`] renders
-//! compile-time checked Jinja-style templates optimized for LLM comprehension.
-//! Users may also implement [`OutputRenderer`] to supply custom formatting.
+//! With `templates`, `AskamaRenderer` is the default and uses compile-time checked templates.
+//! [`PlainTextRenderer`] is always available and is the fallback without that feature. Install a
+//! custom [`OutputRenderer`] with [`CodeModeBuilder::renderer`](crate::CodeModeBuilder::renderer)
+//! when the client needs a different text contract.
+//!
+//! Rendering is separate from retrieval and execution: search backends produce hits, executors
+//! produce [`ExecuteOutput`], and renderers turn view models into text. The server attaches
+//! optional MCP `structured_content` separately according to [`RenderConfig`]; custom renderers
+//! do not need to attach it themselves.
+//!
+//! [`RenderConfig::max_result_bytes`] applies only to result JSON rendered by `render_execute`.
+//! It does not truncate structured content, console logs, detailed declarations, or concise
+//! search output. Renderer errors are mapped by the server to an internal MCP error.
+//!
+//! ```rust
+//! use rmcp_codemode::{ExecuteOutput, OutputRenderer, PlainTextRenderer, RenderConfig};
+//!
+//! let output = ExecuteOutput {
+//!     ok: true,
+//!     result: serde_json::json!({ "answer": 42 }),
+//!     error: None,
+//!     logs: Vec::new(),
+//!     logs_truncated: false,
+//!     duration_ms: 1,
+//!     tool_calls: 0,
+//! };
+//! let text = PlainTextRenderer.render_execute(
+//!     &output,
+//!     "execute_code",
+//!     &RenderConfig::default(),
+//! )?;
+//! assert!(text.contains("\"answer\": 42"));
+//! # Ok::<(), rmcp_codemode::CodeModeError>(())
+//! ```
 
 #[cfg(feature = "templates")]
 pub mod askama;
@@ -63,15 +94,22 @@ pub struct SearchDetailedView {
     pub execute_tool_name: String,
 }
 
-/// Pluggable renderer converting search and execution results into agent-facing text.
+/// Pluggable conversion of search and execution outcomes into agent-facing text.
+///
+/// Implementations must be `Send + Sync` and should produce deterministic, self-correcting text.
+/// Return [`CodeModeError::Render`] when formatting fails; the server converts that into an MCP
+/// internal error. Do not mutate search/execution data or attach MCP structured content here.
 pub trait OutputRenderer: Send + Sync {
-    /// Renders a `concise` `search_tools` response.
+    /// Renders concise search summaries, including misses and available-group hints.
     fn render_search_concise(&self, view: &SearchConciseView) -> Result<String, CodeModeError>;
 
-    /// Renders a `detailed` (`d.ts`) `search_tools` response.
+    /// Renders generated TypeScript declarations for detailed search results.
     fn render_search_detailed(&self, view: &SearchDetailedView) -> Result<String, CodeModeError>;
 
-    /// Renders an `execute_code` response (both success and failure, including captured `console.*` logs).
+    /// Renders execution success or failure, captured logs, and result JSON.
+    ///
+    /// Honor [`RenderConfig::pretty_json_result`] and [`RenderConfig::max_result_bytes`] to stay
+    /// consistent with the built-in renderers.
     fn render_execute(
         &self,
         output: &ExecuteOutput,
@@ -104,7 +142,11 @@ pub(crate) fn format_result_json(result: &serde_json::Value, config: &RenderConf
     )
 }
 
-/// Lightweight plain-text fallback renderer used when the `templates` feature is disabled.
+/// Lightweight plain-text renderer available in every feature combination.
+///
+/// It is the default without `templates` and can also be selected explicitly in an all-features
+/// build. Detailed search results are wrapped in a TypeScript code fence; execution results and
+/// errors include captured logs.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PlainTextRenderer;
 

@@ -1,4 +1,9 @@
-//! Fielded BM25F search engine with namespace/group glob filtering.
+//! Fielded BM25F indexing and deterministic retrieval over MCP tools.
+//!
+//! Most users configure this through [`SearchConfig`] and
+//! [`CodeModeBuilder::search`](crate::CodeModeBuilder::search). The [`Bm25fSearcher`] type is the
+//! built-in implementation for advanced standalone use; query semantics are documented in the
+//! [`search` module](crate::search#query-modes).
 
 use std::collections::{HashMap, HashSet};
 
@@ -15,8 +20,15 @@ struct DocFields {
     len: [usize; 4],
 }
 
-/// Pure-Rust fielded BM25F searcher supporting keyword queries, group glob prefixes
-/// (`github.*`, `github.pr.*`), and exact tool name lookup.
+/// Pure-Rust fielded BM25F searcher with group filters and exact tool lookup.
+///
+/// The index is immutable after construction. It weights four fields independently—names,
+/// descriptions, schema names, and schema descriptions—and uses [`SearchConfig::weights`] for
+/// field boosts, length normalization, and term saturation. Keyword matching is OR-based; equal
+/// scores are ordered by JavaScript path.
+///
+/// Build a new value when the tool set or search configuration changes. [`Tokenizer::from_config`]
+/// is used internally, so Chinese configuration and `search-zh` behavior are preserved.
 #[derive(Debug)]
 pub struct Bm25fSearcher {
     config: SearchConfig,
@@ -31,7 +43,14 @@ pub struct Bm25fSearcher {
 }
 
 impl Bm25fSearcher {
-    /// Builds a [`Bm25fSearcher`] index over the given searchable tools.
+    /// Builds an immutable index over searchable `entries`.
+    ///
+    /// `root_namespace` must match the prefix used in each [`IndexedTool::js_path`]. It enables
+    /// exact lookup by full path (`tools.github.pr.list`), path without root (`github.pr.list`),
+    /// and original MCP name, and lets group filters optionally include that root.
+    ///
+    /// Entries are expected to have passed exposure filtering. Empty indexes are valid and simply
+    /// produce empty outcomes.
     #[must_use]
     pub fn build(
         entries: Vec<IndexedTool>,

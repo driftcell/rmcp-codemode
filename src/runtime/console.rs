@@ -1,10 +1,31 @@
-//! Bounded `console.*` log collector shared between JS host callbacks and execution output.
+//! Bounded `console.*` log collection for executor implementations.
+//!
+//! [`ConsoleCollector`] is a low-level helper for custom [`CodeExecutor`](crate::CodeExecutor)
+//! implementations as well as the built-in QuickJS backend. Clones share the same entries, so a
+//! collector can be moved into host callbacks and snapshotted after execution.
 
 use std::sync::{Arc, Mutex};
 
 use crate::runtime::{ConsoleEntry, ConsoleLevel};
 
-/// Thread-safe, bounded collector for `console.log/info/warn/error/debug` messages.
+/// Thread-safe collector with entry-count and UTF-8 message-byte budgets.
+///
+/// Once either budget is exhausted, the truncation flag is set and subsequent entries are
+/// dropped. A message crossing the byte budget is clipped on a character boundary and receives
+/// a `... [truncated]` marker; the marker itself is additional to the message-byte budget.
+/// Zero for either budget truncates before the first complete entry.
+///
+/// ```rust
+/// use rmcp_codemode::runtime::console::ConsoleCollector;
+/// use rmcp_codemode::ConsoleLevel;
+///
+/// let logs = ConsoleCollector::new(1, 100);
+/// logs.push(ConsoleLevel::Info, "ready".into());
+/// logs.push(ConsoleLevel::Warn, "not retained".into());
+/// let (entries, truncated) = logs.snapshot();
+/// assert_eq!(entries.len(), 1);
+/// assert!(truncated);
+/// ```
 #[derive(Debug, Clone)]
 pub struct ConsoleCollector {
     inner: Arc<Mutex<CollectorState>>,
@@ -20,13 +41,16 @@ struct CollectorState {
 }
 
 impl ConsoleCollector {
-    /// Creates a new [`ConsoleCollector`] with explicit entry count and UTF-8 byte limits.
+    /// Creates a shared collector with explicit entry count and UTF-8 message-byte limits.
     #[must_use]
     pub fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self { inner: Arc::new(Mutex::new(CollectorState::default())), max_entries, max_bytes }
     }
 
-    /// Appends a formatted log entry, truncating gracefully once limits are reached.
+    /// Appends a formatted entry unless truncation has already begun.
+    ///
+    /// This method is synchronous and intended for short host-callback critical sections. Poisoned
+    /// locks are recovered so a logging failure does not panic the executor.
     pub fn push(&self, level: ConsoleLevel, message: String) {
         let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
 
@@ -61,7 +85,7 @@ impl ConsoleCollector {
         guard.entries.push(ConsoleEntry { level, message });
     }
 
-    /// Snapshots all captured entries and the truncation flag.
+    /// Returns a point-in-time copy of all retained entries and the truncation flag.
     #[must_use]
     pub fn snapshot(&self) -> (Vec<ConsoleEntry>, bool) {
         let guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

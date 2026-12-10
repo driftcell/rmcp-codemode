@@ -53,6 +53,26 @@ jobs:
       - name: Test
         run: just test
 
+  docs:
+    name: Docs
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - *install-just
+      - *install-rust
+      - *cache
+      - name: Build documentation
+        run: just doc
+      - name: Test documentation examples
+        run: just test-docs
+      - name: Install nightly Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: nightly
+      - name: Simulate docs.rs build
+        run: just doc-docsrs
+
   feature_matrix:
     name: Features (${{ matrix.features || 'none' }})
     runs-on: ubuntu-latest
@@ -96,7 +116,7 @@ jobs:
   check:
     name: Check
     if: ${{ always() }}
-    needs: [quality, feature_matrix, msrv]
+    needs: [quality, docs, feature_matrix, msrv]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -104,10 +124,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          printf 'quality=%s\nfeature_matrix=%s\nmsrv=%s\n' \
+          printf 'quality=%s\ndocs=%s\nfeature_matrix=%s\nmsrv=%s\n' \
             "${{ needs.quality.result }}" \
+            "${{ needs.docs.result }}" \
             "${{ needs.feature_matrix.result }}" \
             "${{ needs.msrv.result }}"
           test "${{ needs.quality.result }}" = success
+          test "${{ needs.docs.result }}" = success
           test "${{ needs.feature_matrix.result }}" = success
           test "${{ needs.msrv.result }}" = success
