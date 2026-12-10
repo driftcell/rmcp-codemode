@@ -38,22 +38,8 @@ impl Bm25fSearcher {
         config: SearchConfig,
         root_namespace: impl Into<String>,
     ) -> Self {
-        let tokenizer = Tokenizer::new(config.stop_words.iter().cloned());
-        Self::build_with_tokenizer(entries, config, root_namespace, tokenizer)
-    }
-
-    /// Builds an index with a caller-provided tokenizer.
-    ///
-    /// With `search-zh`, use [`Tokenizer::with_zh_domain_words`] to inject domain terms. Custom
-    /// Jieba dictionaries have different search-mode sub-gram behavior in jieba-rs 0.12.
-    #[must_use]
-    pub fn build_with_tokenizer(
-        entries: Vec<IndexedTool>,
-        config: SearchConfig,
-        root_namespace: impl Into<String>,
-        tokenizer: Tokenizer,
-    ) -> Self {
         let root_namespace = root_namespace.into();
+        let tokenizer = Tokenizer::from_config(&config);
 
         let mut docs = Vec::with_capacity(entries.len());
         let mut total_len = [0usize; 4];

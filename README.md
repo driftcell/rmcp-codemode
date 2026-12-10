@@ -166,7 +166,16 @@ Internal `rmcp_codemode/exposure` metadata is stripped automatically before `too
 
 All three subsystems are backed by public traits (`CodeExecutor`, `ToolSearcher`, `OutputRenderer`) so you can swap in custom implementations or use `rmcp_codemode::schema::generate_dts` standalone with `--no-default-features`.
 
-With `search-zh`, Han runs use Jieba search-mode indexing and precise query segmentation; Kana/Hangul retain the bigram fallback. `DEFAULT_ZH_STOP_WORDS` is merged into the default stop-word list. Custom Han domain terms can be injected with `Tokenizer::with_zh_domain_words` and `Bm25fSearcher::build_with_tokenizer`, then supplied through `CodeModeBuilder::searcher`. This avoids changing `SearchConfig`'s public shape. In jieba-rs 0.12, custom dictionary materialization has different search-mode sub-gram behavior from the default static dictionary. The feature is native-oriented because the embedded dictionary uses `include-flate`/zstd.
+With `search-zh`, Han runs use Jieba search-mode indexing and precise query segmentation; Kana/Hangul retain the bigram fallback. Chinese stop words live in `SearchConfig::zh_stop_words` (defaulting to `DEFAULT_ZH_STOP_WORDS`), independently of the general `stop_words`. Domain terms are configured directly:
+
+```rust
+let search = SearchConfig::builder()
+    .zh_domain_words(["工作项", "流水线", "合并请求"])
+    .build();
+let server = CodeMode::builder(MyServer::new()).search(search).build();
+```
+
+`Tokenizer::from_config` provides the same configuration path for direct tokenizer users. `zh_stop_words` replaces the Chinese defaults when called explicitly. Custom Jieba instances are cached process-wide by normalized domain-word set with a bounded cache of eight sets, so per-request catalog rebuilds do not repeatedly materialize the same dictionary. These fields are inert without `search-zh`. In jieba-rs 0.12, custom dictionary materialization has different search-mode sub-gram behavior from the default static dictionary. The feature is native-oriented because the embedded dictionary uses `include-flate`/zstd.
 
 ## MSRV & License
 

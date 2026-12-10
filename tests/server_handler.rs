@@ -13,7 +13,9 @@ use rmcp::model::{
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{ServerHandler, ServiceExt, tool, tool_handler, tool_router};
-use rmcp_codemode::{CatalogScope, CodeMode, ExecutionConfig, Exposure, RenderConfig};
+use rmcp_codemode::{
+    CatalogScope, CodeMode, ExecutionConfig, Exposure, RenderConfig, SearchConfig,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -131,6 +133,15 @@ impl DemoServer {
         Parameters(req): Parameters<SendEmailReq>,
     ) -> Result<String, McpError> {
         Ok(format!("sent to {} ({})", req.to, req.subject))
+    }
+
+    #[tool(
+        name = "catalog.warehouse.list",
+        description = "查看仓库列表",
+        annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
+    )]
+    async fn warehouse_list(&self) -> Result<String, McpError> {
+        Ok("warehouse".into())
     }
 
     #[tool(
@@ -553,4 +564,28 @@ fn instructions_omit_search_tool_when_search_feature_is_disabled() {
 
     assert!(!text.contains("search_tools"), "{text:?}");
     assert!(text.contains("execute_code"), "{text:?}");
+}
+
+#[cfg(feature = "search-zh")]
+#[tokio::test]
+async fn search_zh_configuration_flows_through_code_mode_builder() {
+    let server = CodeMode::builder(DemoServer::new())
+        .search(SearchConfig::builder().zh_domain_words(["仓库列表"]).build())
+        .build();
+
+    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+    let server_task = tokio::spawn(async move {
+        let running = server.serve(server_io).await.expect("server serve");
+        let _ = running.waiting().await;
+    });
+    let client = ().serve(client_io).await.expect("client connect");
+
+    let mut search = CallToolRequestParams::new("search_tools");
+    search.arguments = obj(json!({"query": "仓库列表"}));
+    let response = client.call_tool(search).await.expect("search Chinese domain words");
+    let text = first_text(&response);
+    assert!(text.contains("tools.catalog.warehouse.list"), "{text}");
+
+    client.cancel().await.expect("client shutdown");
+    let _ = server_task.await;
 }

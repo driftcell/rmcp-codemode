@@ -38,17 +38,45 @@ fn chinese_stop_words_and_mixed_scripts_are_handled() {
 
 #[test]
 fn custom_domain_words_are_isolated_from_the_default_dictionary() {
-    let default = tokenizer();
-    let custom = Tokenizer::with_zh_domain_words(
-        DEFAULT_STOP_WORDS.iter().chain(DEFAULT_ZH_STOP_WORDS).copied(),
-        ["仓库列表"],
-    );
+    let default = Tokenizer::from_config(&SearchConfig::default());
+    let custom_config = SearchConfig::builder().zh_domain_words(["仓库列表"]).build();
+    let custom = Tokenizer::from_config(&custom_config);
 
     assert_eq!(default.tokenize_query("查看仓库列表"), ["查看", "仓库", "列表"]);
     assert_eq!(custom.tokenize_query("查看仓库列表"), ["查看", "仓库列表"]);
     // Custom dictionaries do not preserve the default static dictionary's search-mode behavior.
     // This fixture keeps both the component words and the injected full domain term.
     assert_eq!(custom.tokenize_index("查看仓库列表"), ["查看", "仓库", "列表", "仓库列表"]);
+
+    let entries = vec![IndexedTool {
+        tool: Tool::new("warehouse.list", "查看仓库列表", Arc::new(JsonObject::new())),
+        js_path: "tools.warehouse.list".into(),
+        group_segments: vec!["warehouse".into()],
+    }];
+    let searcher = Bm25fSearcher::build(entries, custom_config, "tools");
+    let result =
+        searcher.search(&SearchQuery { query: Some("仓库列表".into()), ..Default::default() });
+    assert_eq!(result.hits.len(), 1);
+    assert_eq!(result.hits[0].mcp_name, "warehouse.list");
+}
+
+#[test]
+fn chinese_configuration_is_independent_and_builder_driven() {
+    let defaults = SearchConfig::default();
+    assert!(!defaults.stop_words.contains(&"与".to_string()));
+    assert!(defaults.zh_stop_words.contains(&"与".to_string()));
+    assert!(defaults.zh_domain_words.is_empty());
+
+    let config = SearchConfig::builder()
+        .zh_stop_words(["查询"])
+        .zh_domain_words(["仓库列表", " 仓库列表 ", "not-han"])
+        .build();
+    assert_eq!(config.zh_domain_words, ["仓库列表", "not-han"]);
+    let tokenizer = Tokenizer::from_config(&config);
+    let tokens = tokenizer.tokenize_query("查询客户订单与账单信息");
+    assert!(!tokens.contains(&"查询".to_string()));
+    assert!(tokens.contains(&"客户".to_string()));
+    assert!(tokens.contains(&"订单".to_string()));
 }
 
 #[test]

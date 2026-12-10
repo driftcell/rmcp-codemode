@@ -292,9 +292,13 @@ pub struct SearchConfig {
     pub inject_group_hints: bool,
     /// BM25F field weights and parameters.
     pub weights: Bm25fWeights,
-    /// Domain stop words removed during tokenization. With `search-zh`, the defaults also
-    /// include [`DEFAULT_ZH_STOP_WORDS`].
+    /// General stop words removed during tokenization.
     pub stop_words: Vec<String>,
+    /// Chinese function words removed from Jieba tokens. Used only with `search-zh`.
+    pub zh_stop_words: Vec<String>,
+    /// Han domain terms added to the Jieba dictionary. Used only with `search-zh`.
+    /// Up to eight normalized domain-word sets are cached process-wide.
+    pub zh_domain_words: Vec<String>,
 }
 
 /// Default minimal tool-domain stop words (preserves action verbs like `get`, `list`, `create`, `delete`).
@@ -311,20 +315,15 @@ pub const DEFAULT_ZH_STOP_WORDS: &[&str] = &[
 
 impl Default for SearchConfig {
     fn default() -> Self {
-        let stop_words: Vec<String> = DEFAULT_STOP_WORDS.iter().map(|s| (*s).to_string()).collect();
-        #[cfg(feature = "search-zh")]
-        let stop_words = {
-            let mut words = stop_words;
-            words.extend(DEFAULT_ZH_STOP_WORDS.iter().map(|s| (*s).to_string()));
-            words
-        };
         Self {
             default_format: SearchFormat::Concise,
             default_limit: 10,
             max_limit: 30,
             inject_group_hints: true,
             weights: Bm25fWeights::default(),
-            stop_words,
+            stop_words: DEFAULT_STOP_WORDS.iter().map(|s| (*s).to_string()).collect(),
+            zh_stop_words: DEFAULT_ZH_STOP_WORDS.iter().map(|s| (*s).to_string()).collect(),
+            zh_domain_words: Vec::new(),
         }
     }
 }
@@ -387,6 +386,42 @@ impl SearchConfigBuilder {
         S: Into<String>,
     {
         self.inner.stop_words = words.into_iter().map(|s| s.into().to_lowercase()).collect();
+        self
+    }
+
+    /// Replaces the Chinese stop-word list used with `search-zh`.
+    #[must_use]
+    pub fn zh_stop_words<I, S>(mut self, words: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.inner.zh_stop_words = words
+            .into_iter()
+            .map(Into::into)
+            .map(|word: String| word.trim().to_string())
+            .filter(|word| !word.is_empty())
+            .collect();
+        self
+    }
+
+    /// Replaces the Han domain terms added to Jieba with `search-zh`.
+    #[must_use]
+    pub fn zh_domain_words<I, S>(mut self, words: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.inner.zh_domain_words = {
+            let mut normalized: Vec<String> = words
+                .into_iter()
+                .map(Into::into)
+                .map(|word: String| word.trim().to_string())
+                .filter(|word| !word.is_empty())
+                .collect();
+            normalized.dedup();
+            normalized
+        };
         self
     }
 
