@@ -9,7 +9,7 @@ Instead of flooding an LLM's context window with dozens or hundreds of full JSON
 
 ## Architecture
 
-![Architecture overview showing how CodeMode wraps an rmcp server with search_tools and execute_code.](docs/architecture.svg)
+![Architecture overview showing how CodeMode wraps an rmcp server with search_tools and execute_code.](https://raw.githubusercontent.com/driftcell/rmcp-codemode/main/docs/architecture.svg)
 
 ## Quick Start
 
@@ -19,6 +19,9 @@ Add `rmcp-codemode` to your `Cargo.toml`:
 [dependencies]
 rmcp = { version = "3.13", features = ["server", "macros", "transport-io"] }
 rmcp-codemode = "0.1"
+schemars = "1.2"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
 Keep your existing `#[tool_router]` and `#[tool_handler]` untouched—just wrap your server with `CodeMode::new(...)` or `CodeMode::builder(...)`:
@@ -28,7 +31,7 @@ use std::time::Duration;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::{ErrorData as McpError, ServerHandler, ServiceExt, tool, tool_handler, tool_router};
-use rmcp_codemode::{CodeMode, ExecutionConfig, Exposure, NamespaceStrategy};
+use rmcp_codemode::{CodeMode, ExecutionConfig, NamespaceStrategy};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -153,5 +156,5 @@ All three subsystems are backed by public traits (`CodeExecutor`, `ToolSearcher`
 
 ## MSRV & License
 
-- **MSRV**: Rust `1.88` (matching `rmcp` 3.x)
+- **Library MSRV**: Rust `1.88` (matching `rmcp` 3.x); development and test dependencies may require a newer toolchain.
 - **License**: MIT, Copyright (c) 2026 Driftcell
