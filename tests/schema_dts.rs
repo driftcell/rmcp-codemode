@@ -7,8 +7,8 @@ use oxc_span::SourceType;
 use rmcp::handler::server::tool::{schema_for_output, schema_for_type};
 use rmcp::model::{JsonObject, Tool, ToolAnnotations};
 use rmcp_codemode::{
-    CodeMode, CodeModeConfig, CodeModeError, Exposure, NamespaceStrategy, TsGenOptions,
-    ValidationError, generate_dts, sanitize_identifier,
+    Catalog, CodeModeConfig, Exposure, NamespaceStrategy, TsGenOptions, ValidationError,
+    generate_dts, sanitize_identifier,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -265,10 +265,6 @@ fn avoids_ts2411_on_additional_properties_and_preserves_serde_flatten_properties
     );
 }
 
-#[derive(Clone)]
-struct DummyHandler;
-impl rmcp::ServerHandler for DummyHandler {}
-
 #[test]
 fn validation_catches_collisions_dangling_refs_and_unreachable_exposure() {
     let t_hyphen = Tool::new("github.list-pr", "Hyphen version", Arc::new(JsonObject::new()));
@@ -289,17 +285,15 @@ fn validation_catches_collisions_dangling_refs_and_unreachable_exposure() {
                 code_mode: false,
             }));
 
-    let cm = CodeMode::builder(DummyHandler)
-        .config(CodeModeConfig::builder().namespace("class").build())
-        .build();
+    let tools = vec![t_hyphen, t_under, t_prefix, t_dangling, t_unreachable];
+    let config = CodeModeConfig::builder().namespace("class").build();
+    #[cfg(feature = "search")]
+    let catalog = Catalog::build(tools, &config, None);
+    #[cfg(not(feature = "search"))]
+    let catalog = Catalog::build(tools, &config);
+    let errors = catalog.validation_errors;
 
-    let err = cm
-        .validate_tools(vec![t_hyphen, t_under, t_prefix, t_dangling, t_unreachable])
-        .expect_err("expected validation errors");
-
-    let CodeModeError::Validation(errors) = err else {
-        panic!("expected CodeModeError::Validation, got {err:?}");
-    };
+    assert!(!errors.is_empty(), "expected validation errors");
 
     assert!(errors.iter().any(|e| matches!(e, ValidationError::InvalidRootNamespace { .. })));
     assert!(errors.iter().any(|e| matches!(e, ValidationError::IdentifierCollision { .. })));

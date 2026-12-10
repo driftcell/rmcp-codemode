@@ -3,15 +3,38 @@ set default-list := true
 alias c := check
 alias t := test
 
+msrv-toolchain := "1.88.0"
+
 [group('dev')]
 check:
     @echo ">> fmt"
-    @cargo fmt --all -- --check
+    @just fmt
     @echo ">> clippy"
-    @cargo clippy --workspace --all-targets --all-features -- -D warnings
+    @just clippy
     @echo ">> test"
     @just test
 
 [group('dev')]
-test package="":
-    @RUST_BACKTRACE=1 cargo test {{ if package == "" { "--workspace" } else { "-p " + package } }} --all-features
+fmt:
+    @cargo fmt --package rmcp-codemode -- --check
+
+[group('dev')]
+clippy:
+    @cargo clippy --locked --package rmcp-codemode --all-targets --all-features -- -D warnings
+
+[group('dev')]
+test package="rmcp-codemode":
+    @RUST_BACKTRACE=1 cargo test --locked --package {{ package }} --all-features
+
+[group('ci')]
+test-features features="":
+    @RUST_BACKTRACE=1 cargo test --locked --package rmcp-codemode --no-default-features --lib --tests {{ if features == "" { "" } else { "--features " + features } }}
+
+[group('ci')]
+msrv-update:
+    @cargo +{{ msrv-toolchain }} generate-lockfile --manifest-path ci/msrv/Cargo.toml
+
+[group('ci')]
+msrv-check:
+    @cargo +{{ msrv-toolchain }} check --locked --manifest-path ci/msrv/Cargo.toml --all-features
+    @cargo +{{ msrv-toolchain }} check --locked --manifest-path ci/msrv/Cargo.toml --no-default-features

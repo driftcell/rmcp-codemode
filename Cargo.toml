@@ -34,6 +34,21 @@ oxc_allocator = "0.162"
 oxc_parser = "0.162"
 oxc_span = "0.162"
 
+[[test]]
+name = "runtime_quickjs"
+path = "tests/runtime_quickjs.rs"
+required-features = ["quickjs"]
+
+[[test]]
+name = "search_bm25f"
+path = "tests/search_bm25f.rs"
+required-features = ["search"]
+
+[[test]]
+name = "server_handler"
+path = "tests/server_handler.rs"
+required-features = ["quickjs", "search", "templates"]
+
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
