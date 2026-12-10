@@ -550,7 +550,8 @@ fn build_tool_jsdoc(tool: &Tool, sanitized_fn: &str) -> String {
     lines.join("\n")
 }
 
-/// Formats non-`None` fields of [`ToolAnnotations`] as concise `key=value` pairs.
+/// Formats the read-only, destructive, idempotent, and open-world hints as `key=value` pairs.
+/// Other annotation fields, including `title`, are intentionally omitted.
 #[must_use]
 pub fn format_annotation_pairs(ann: &ToolAnnotations) -> Vec<String> {
     let mut out = Vec::new();

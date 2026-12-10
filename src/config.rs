@@ -400,7 +400,8 @@ pub struct ExecutionConfig {
     pub max_tool_calls: usize,
     /// Maximum number of `console.*` entries captured.
     pub max_console_entries: usize,
-    /// Maximum total UTF-8 bytes captured across all `console.*` entries.
+    /// Maximum total UTF-8 bytes retained across all `console.*` entries.
+    /// A truncation marker is appended after clipping and is not included in this budget.
     pub max_console_bytes: usize,
     /// Optional policy guard: if `true`, only tools with `read_only_hint == Some(true)` may be called.
     pub read_only_only: bool,
@@ -409,8 +410,9 @@ pub struct ExecutionConfig {
     /// matching the MCP specification default where `destructiveHint` defaults to `true`.
     pub deny_destructive: bool,
     /// Whether to strip common TypeScript type syntax (`: Type`, `as Type`, `satisfies Type`,
-    /// `interface`, `type` aliases, non-null `!`, and Markdown code fences) before evaluating
-    /// in QuickJS. Enabled by default (`true`) so LLM-generated TypeScript executes cleanly.
+    /// `interface`, `type` aliases, and non-null `!`) before evaluating in QuickJS.
+    /// Enabled by default (`true`) so LLM-generated TypeScript executes cleanly.
+    /// One outer Markdown code fence is always removed, independently of this setting.
     pub strip_typescript: bool,
 }
 
@@ -557,7 +559,8 @@ impl Default for MetaToolsConfig {
 /// Output rendering configuration for `search_tools` and `execute_code`.
 #[derive(Debug, Clone)]
 pub struct RenderConfig {
-    /// Whether to also populate `CallToolResult::structured_content` alongside rendered text for `execute_code`.
+    /// Whether to attach the full `ExecuteOutput` as `CallToolResult::structured_content`.
+    /// This is not truncated by `max_result_bytes`.
     pub include_structured_execute_result: bool,
     /// Whether to also populate `CallToolResult::structured_content` alongside rendered text for `search_tools`.
     pub include_structured_search_result: bool,
@@ -565,7 +568,8 @@ pub struct RenderConfig {
     pub pretty_json_result: bool,
     /// Maximum UTF-8 byte length of the serialized JSON return payload rendered into text output.
     ///
-    /// Protects LLM context windows from oversized script return values. Set to `0` for unlimited.
+    /// Helps bound LLM context usage. Set to `0` for unlimited. The truncation marker is appended
+    /// outside this budget. Structured content, console logs, and errors are not limited by it.
     /// Default is `64 KiB` (`65_536` bytes).
     pub max_result_bytes: usize,
 }

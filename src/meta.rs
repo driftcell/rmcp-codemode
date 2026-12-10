@@ -82,7 +82,7 @@ pub fn parse_exposure(tool: &Tool) -> Option<Exposure> {
     }
 }
 
-/// Returns a cloned [`Tool`] with internal `rmcp_codemode/*` keys stripped from `meta`.
+/// Returns a cloned [`Tool`] with the internal [`EXPOSURE_KEY`] entry stripped from `meta`.
 #[must_use]
 pub fn strip_internal_meta(tool: &Tool) -> Tool {
     let mut cloned = tool.clone();
