@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/driftcell/rmcp-codemode/compare/v0.1.1...v0.2.0) - 2026-12-10
+
+### Added
+
+- *(search)* add optional jieba segmentation ([#15](https://github.com/driftcell/rmcp-codemode/pull/15))
+
+### Fixed
+
+- *(ci)* refresh msrv lockfile before checking ([#18](https://github.com/driftcell/rmcp-codemode/pull/18))
+- *(search)* normalize unicode and reject tokenless queries ([#11](https://github.com/driftcell/rmcp-codemode/pull/11))
+- *(handler)* enforce exposure in get_tool ([#8](https://github.com/driftcell/rmcp-codemode/pull/8))
+- *(render)* align empty plaintext search output ([#12](https://github.com/driftcell/rmcp-codemode/pull/12))
+- *(search)* clamp zero max limit safely ([#10](https://github.com/driftcell/rmcp-codemode/pull/10))
+- *(runtime)* classify quickjs errors structurally ([#9](https://github.com/driftcell/rmcp-codemode/pull/9))
+- *(handler)* propagate code mode lifecycle info ([#7](https://github.com/driftcell/rmcp-codemode/pull/7))
+
+### Other
+
+- *(search)* configure jieba through search config ([#17](https://github.com/driftcell/rmcp-codemode/pull/17))
+- verify feature combinations and msrv ([#14](https://github.com/driftcell/rmcp-codemode/pull/14))
+- clarify operational safety semantics ([#13](https://github.com/driftcell/rmcp-codemode/pull/13))
+
 ## [0.1.1](https://github.com/driftcell/rmcp-codemode/compare/v0.1.0...v0.1.1) - 2026-12-10
 
 ### Fixed
