@@ -201,13 +201,11 @@ async fn end_to_end_mcp_client_server_codemode_workflow() {
     let health_tool = &listed.tools[0];
     assert!(health_tool.meta.is_none());
 
-    // search_tools must carry group hints and read-only annotations.
+    // search_tools has a static description and read-only annotations.
     let search_tool = &listed.tools[1];
     let search_desc = search_tool.description.as_deref().unwrap_or_default();
-    assert!(
-        search_desc.contains("github (3)") && search_desc.contains("gmail (1)"),
-        "expected group hints in search_tools description, got: {search_desc}"
-    );
+    assert!(search_desc.contains("Omit query to browse"), "got: {search_desc}");
+    assert!(!search_desc.contains("Available groups:"), "got: {search_desc}");
     assert_eq!(search_tool.annotations.as_ref().and_then(|a| a.read_only_hint), Some(true));
 
     // 2. Direct tool call to `system.health` succeeds.
@@ -230,15 +228,16 @@ async fn end_to_end_mcp_client_server_codemode_workflow() {
         "expected self-correction guidance, got: {blocked_text}"
     );
 
-    // 4. search_tools default concise mode with group glob `github.pr.*`.
+    // 4. A small group browsed without a query short-circuits to full declarations.
     let mut search_req = CallToolRequestParams::new("search_tools");
     search_req.arguments = obj(json!({ "group": "github.pr.*" }));
-    let concise_resp = client.call_tool(search_req).await.expect("search concise");
-    let concise_text = first_text(&concise_resp);
-    assert!(concise_text.contains("tools.github.pr.create"), "got:\n{concise_text}");
-    assert!(concise_text.contains("tools.github.pr.list"), "got:\n{concise_text}");
-    assert!(concise_text.contains("read-only"), "expected annotation badge in:\n{concise_text}");
-    assert!(!concise_text.contains("tools.gmail.send_email"));
+    let browse_resp = client.call_tool(search_req).await.expect("browse small group");
+    let browse_text = first_text(&browse_resp);
+    assert!(browse_text.contains("```ts"), "got:\n{browse_text}");
+    assert!(browse_text.contains("namespace pr"), "got:\n{browse_text}");
+    assert!(browse_text.contains("export function create"), "got:\n{browse_text}");
+    assert!(browse_text.contains("export function list"), "got:\n{browse_text}");
+    assert!(!browse_text.contains("gmail"));
 
     // 5. search_tools detailed mode returns valid TypeScript .d.ts wrapped in Askama template.
     let mut detail_req = CallToolRequestParams::new("search_tools");
@@ -314,6 +313,60 @@ async fn end_to_end_mcp_client_server_codemode_workflow() {
     assert!(deny_text.contains("## Execution Failed"), "got:\n{deny_text}");
     assert!(deny_text.contains("policy_denied"), "got:\n{deny_text}");
     assert!(deny_text.contains("[log] attempting destructive call"), "got:\n{deny_text}");
+
+    client.cancel().await.expect("client shutdown");
+    let _ = server_task.await;
+}
+
+#[tokio::test]
+async fn hierarchical_browse_modes_render_markdown_and_structured_content() {
+    let server = CodeMode::builder(DemoServer::new())
+        .browse_inline_limit(0)
+        .browse_max_entries(2)
+        .render(RenderConfig::builder().include_structured_search_result(true).build())
+        .build();
+    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+    let server_task = tokio::spawn(async move {
+        let running = server.serve(server_io).await.expect("server serve");
+        let _ = running.waiting().await;
+    });
+    let client = ().serve(client_io).await.expect("client connect");
+
+    let root =
+        client.call_tool(CallToolRequestParams::new("search_tools")).await.expect("root browse");
+    let root_text = first_text(&root);
+    assert!(root_text.contains("## Tool Groups (5 tools)"), "got:\n{root_text}");
+    assert!(root_text.contains("### Subgroups"), "got:\n{root_text}");
+    assert!(root_text.contains("Showing 2 of 3 entries"), "got:\n{root_text}");
+    assert!(!root_text.contains("system.health"), "direct-only tool leaked:\n{root_text}");
+    let structured = root.structured_content.as_ref().expect("structured browse");
+    assert_eq!(structured["mode"], "browse");
+    assert_eq!(structured["total_matched"], 5);
+    assert_eq!(structured["truncated"], true);
+
+    let mut nested_req = CallToolRequestParams::new("search_tools");
+    nested_req.arguments = obj(json!({ "query": "  ", "group": "github.pr.*" }));
+    let nested = client.call_tool(nested_req).await.expect("nested browse");
+    let nested_text = first_text(&nested);
+    assert!(nested_text.contains("## Group: `github.pr` (2 tools)"), "got:\n{nested_text}");
+    assert!(nested_text.contains("`github.pr.create`"), "got:\n{nested_text}");
+    assert!(!nested_text.contains("github.branch.delete"));
+
+    let mut glob_req = CallToolRequestParams::new("search_tools");
+    glob_req.arguments = obj(json!({ "group": "*.pr" }));
+    let glob = client.call_tool(glob_req).await.expect("glob browse");
+    let glob_text = first_text(&glob);
+    assert!(glob_text.contains("tools.github.pr.create"), "got:\n{glob_text}");
+    assert!(glob_text.contains("tools.github.pr.list"), "got:\n{glob_text}");
+    assert!(!glob_text.contains("github.branch.delete"));
+
+    let mut empty_req = CallToolRequestParams::new("search_tools");
+    empty_req.arguments = obj(json!({ "group": "missing.*" }));
+    let empty = client.call_tool(empty_req).await.expect("empty browse");
+    assert!(!is_error_response(&empty));
+    let empty_text = first_text(&empty);
+    assert!(empty_text.contains("No visible tools exist under `missing`"), "got:\n{empty_text}");
+    assert!(empty_text.contains("view top-level groups"), "got:\n{empty_text}");
 
     client.cancel().await.expect("client shutdown");
     let _ = server_task.await;
@@ -407,7 +460,10 @@ async fn follows_list_tools_pagination_and_respects_per_request_scope() {
     search_req.arguments = obj(json!({ "group": "page2.*" }));
     let search_resp = client.call_tool(search_req).await.expect("search dynamic");
     let search_txt = first_text(&search_resp);
-    assert!(search_txt.contains("tools.page2.gamma"), "expected dynamic tool in:\n{search_txt}");
+    assert!(
+        search_txt.contains("export function gamma"),
+        "expected dynamic tool in:\n{search_txt}"
+    );
 
     client.cancel().await.expect("client shutdown");
     let _ = server_task.await;
@@ -457,6 +513,9 @@ fn get_tool_filters_by_exposure_for_per_request_and_keyed_scopes() {
         assert!(ServerHandler::get_tool(server, "system.health").is_some());
         assert!(ServerHandler::get_tool(server, "search_tools").is_some());
         assert!(ServerHandler::get_tool(server, "execute_code").is_some());
+        let instructions = server.get_info().instructions.expect("instructions");
+        assert!(!instructions.contains("Tool groups available"), "got:\n{instructions}");
+        assert!(!instructions.contains("- `github`"), "got:\n{instructions}");
     }
 }
 
@@ -467,6 +526,8 @@ async fn get_tool_matches_built_global_catalog_set_and_schemas() {
 
     let pre_search = ServerHandler::get_tool(&probe, "search_tools").expect("pre-build search");
     let pre_execute = ServerHandler::get_tool(&probe, "execute_code").expect("pre-build execute");
+    let cold_instructions = probe.get_info().instructions.expect("cold instructions");
+    assert!(!cold_instructions.contains("Tool groups available"), "got:\n{cold_instructions}");
     assert!(ServerHandler::get_tool(&probe, "github.pr.list").is_none());
 
     let (server_io, client_io) = tokio::io::duplex(64 * 1024);
@@ -487,8 +548,13 @@ async fn get_tool_matches_built_global_catalog_set_and_schemas() {
 
     assert_eq!(pre_search.input_schema.as_ref(), post_search.input_schema.as_ref());
     assert_eq!(pre_search.input_schema.as_ref(), listed_search.input_schema.as_ref());
+    assert_eq!(pre_search.description, post_search.description);
+    assert_eq!(pre_search.description, listed_search.description);
     assert_eq!(pre_execute.input_schema.as_ref(), post_execute.input_schema.as_ref());
     assert_eq!(pre_execute.input_schema.as_ref(), listed_execute.input_schema.as_ref());
+    let warm_instructions = probe.get_info().instructions.expect("warm instructions");
+    assert!(warm_instructions.contains("Tool groups available"), "got:\n{warm_instructions}");
+    assert!(warm_instructions.contains("- `github` (3 tools)"), "got:\n{warm_instructions}");
 
     assert!(ServerHandler::get_tool(&probe, "system.health").is_some());
     assert!(ServerHandler::get_tool(&probe, "github.pr.list").is_none());
@@ -516,6 +582,52 @@ impl ServerHandler for CustomInitServer {
         context.peer.set_peer_info(request.clone());
         self.negotiate_initialize(&request)
     }
+}
+
+#[test]
+fn instructions_include_only_root_most_configured_groups_and_preserve_upstream() {
+    let server = CodeMode::builder(CustomInitServer { called: Arc::new(AtomicBool::new(false)) })
+        .group_description("github.pr", "Nested pull requests")
+        .group_description("github.branch.rule", "Nested rules")
+        .group_description("github.*", "GitHub operations")
+        .group_description("gitlab.pr.*", "GitLab pull requests")
+        .group_description("gitlab.branch.rule", "GitLab rules")
+        .build();
+
+    let first = server.get_info().instructions.expect("instructions");
+    let second = server.get_info().instructions.expect("deterministic instructions");
+    assert_eq!(first, second);
+    assert!(first.starts_with("Inner server instructions\n\n"), "got:\n{first}");
+    assert!(first.contains("Code Mode is enabled"), "got:\n{first}");
+    assert!(first.contains("- `github`: GitHub operations"), "got:\n{first}");
+    assert!(first.contains("- `gitlab.pr`: GitLab pull requests"), "got:\n{first}");
+    assert!(first.contains("- `gitlab.branch.rule`: GitLab rules"), "got:\n{first}");
+    assert!(!first.contains("- `github.pr`:"), "got:\n{first}");
+    assert!(!first.contains("- `github.branch.rule`:"), "got:\n{first}");
+
+    let disabled = CodeMode::builder(CustomInitServer { called: Arc::new(AtomicBool::new(false)) })
+        .group_description("github", "GitHub operations")
+        .inject_instructions(false)
+        .build();
+    let text = disabled.get_info().instructions.expect("instructions");
+    assert!(text.contains("Inner server instructions"), "got:\n{text}");
+    assert!(text.contains("Code Mode is enabled"), "got:\n{text}");
+    assert!(!text.contains("Tool groups available"), "got:\n{text}");
+}
+
+#[test]
+fn instructions_cap_configured_groups_at_twelve() {
+    let server = CodeMode::builder(CustomInitServer { called: Arc::new(AtomicBool::new(false)) })
+        .group_descriptions(
+            (0..15).map(|index| (format!("group{index:02}.*"), format!("Description {index:02}"))),
+        )
+        .build();
+    let text = server.get_info().instructions.expect("instructions");
+    for index in 0..12 {
+        assert!(text.contains(&format!("- `group{index:02}`")), "missing {index}:\n{text}");
+    }
+    assert!(!text.contains("- `group12`"), "got:\n{text}");
+    assert!(text.contains("...and 3 more groups"), "got:\n{text}");
 }
 
 #[tokio::test]

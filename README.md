@@ -6,7 +6,7 @@ Minimal-intrusion **Code Mode** middleware for [`rmcp`](https://crates.io/crates
 
 Instead of flooding an LLM's context window with dozens or hundreds of full JSON Schemas in `tools/list`, wrap your existing `rmcp::ServerHandler` in `CodeMode` to collapse your tool catalog into two progressive-disclosure meta-tools:
 
-- **`search_tools`**: Fielded **BM25F** keyword search, namespace/group glob filtering (`github.*`, `github.pr.*`), and exact tool lookup—returning compact `concise` summaries by default or deduplicated TypeScript `.d.ts` declarations (`detailed`) rendered with **Askama**.
+- **`search_tools`**: Hierarchical group browsing plus fielded **BM25F** keyword search, namespace/group glob filtering (`github.*`, `github.pr.*`), and exact tool lookup—returning compact summaries, grouped Markdown, or deduplicated TypeScript `.d.ts` declarations rendered with **Askama**.
 - **`execute_code`**: Embedded **`rquickjs`** async sandbox where authorized tools are bound under a configurable namespace (`tools.<group>.<tool>`), with configurable wall-clock timeout, interrupt step budget, memory/stack caps, optional policy guards (`read_only_only`, `deny_destructive`), and `console.*` log capture.
 
 ## Architecture
@@ -142,16 +142,16 @@ Internal `rmcp_codemode/exposure` metadata is stripped automatically before `too
 
 ## Progressive Discovery & Execution Flow
 
-1. **Discover (`concise`, default)**:
-   `search_tools({ group: "github.pr.*" })` or `search_tools({ query: "pull request review" })` returns compact summaries with annotation badges (`[read-only, idempotent]`).
-2. **Inspect (`detailed`)**:
-   `search_tools({ tools: ["github.pr.create", "github.pr.list"], format: "detailed" })` returns deduplicated TypeScript `.d.ts` declarations with JSDoc comments and `@annotations`.
+1. **Browse groups**:
+   `search_tools({})` lists top-level groups; `search_tools({ group: "github" })` drills down. Small groups and exact paths automatically expand to full declarations.
+2. **Search and inspect**:
+   `search_tools({ query: "pull request review" })` returns ranked concise summaries. `search_tools({ tools: ["github.pr.create", "github.pr.list"], format: "detailed" })` returns deduplicated TypeScript `.d.ts` declarations with JSDoc comments and `@annotations`.
 3. **Execute**:
    `execute_code({ code: "const pr = await tools.github.pr.create({ repo: 'acme/app', title: 'Hi' }); console.log('created', pr.number); return { pr };" })` runs in an isolated QuickJS runtime and returns the JSON result together with captured `console.*` logs.
 
 ### Operational semantics
 
-- Keyword queries use OR matching with BM25F relevance ranking; there is no minimum-score threshold. Omitting `query` (or passing `"*"`) browses the selected group, while `tools: [...]` bypasses ranking for exact lookup.
+- Keyword queries use OR matching with BM25F relevance ranking; there is no minimum-score threshold. A missing, empty, or whitespace-only `query` enters hierarchical browsing, while `tools: [...]` retains exact-lookup precedence. Browse limits are configured with `browse_inline_limit` (default 5) and `browse_max_entries` (default 20); group descriptions and L0 instruction injection are available through the corresponding `CodeMode` builder methods.
 - The default `CatalogScope::Global` is a snapshot. Call `invalidate_catalog()` after dynamic tool changes, or use `PerRequest`/`Keyed` for dynamic or tenant-specific catalogs.
 - Catalog validation is an explicit preflight step through `validate_tools`/`validate_with_context`; serving does not automatically reject collisions, dangling schema references, or invalid exposure combinations.
 - `RenderConfig::max_result_bytes` limits only the result JSON rendered into text. Structured execute results intentionally contain the full `ExecuteOutput`, and console logs/errors have separate or no such budget.

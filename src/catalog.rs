@@ -254,7 +254,7 @@ impl Catalog {
             }
         }
 
-        let search_meta_tool = build_search_meta_tool(config, &top_level_groups);
+        let search_meta_tool = build_search_meta_tool(config);
         let execute_meta_tool = build_execute_meta_tool(config, &code_mode_bindings);
 
         #[cfg(feature = "search")]
@@ -336,27 +336,15 @@ pub(crate) fn resolve_exposure(
     config.default_exposure
 }
 
-pub(crate) fn build_search_meta_tool(
-    config: &CodeModeConfig,
-    top_level_groups: &BTreeMap<String, usize>,
-) -> Tool {
-    let mut description = config
-        .meta_tools
-        .search_tool_description
-        .clone()
-        .unwrap_or_else(|| {
-            format!(
-                "Search available tools by keyword (BM25F), group glob (e.g. \"github.*\", \"github.pr.*\"), or exact tool names. \
-                 Defaults to \"concise\" format; pass format: \"detailed\" to retrieve full TypeScript declarations under `{}`.",
-                config.namespace
-            )
-        });
-
-    if config.search.inject_group_hints && !top_level_groups.is_empty() {
-        let groups_str: Vec<String> =
-            top_level_groups.iter().map(|(g, count)| format!("{g} ({count})")).collect();
-        description.push_str(&format!(" Available groups: {}.", groups_str.join(", ")));
-    }
+pub(crate) fn build_search_meta_tool(config: &CodeModeConfig) -> Tool {
+    let description = config.meta_tools.search_tool_description.clone().unwrap_or_else(|| {
+        format!(
+            "Search available tools by keyword (BM25F), group glob, or exact tool names. \
+             Omit query to browse groups and tools, optionally passing group to drill down. \
+             Provide query to search; pass format: \"detailed\" to retrieve full TypeScript declarations under `{}`.",
+            config.namespace
+        )
+    });
 
     let mut annotations = ToolAnnotations::new();
     annotations.title = Some("Search Tools".to_string());

@@ -231,10 +231,11 @@
 //! }
 //! ```
 //!
-//! Set `format` to `"detailed"` to receive generated TypeScript declarations instead. Use
-//! `tools` for exact lookup by MCP name or JavaScript path. The complete query grammar,
-//! ranking behavior, and custom backend contract are in the
-//! [`search` module][search module].
+//! Omit `query` to browse hierarchical groups and pass `group` to drill down. Small groups and
+//! exact paths automatically expand to detailed declarations. Otherwise, set `format` to
+//! `"detailed"` to receive generated TypeScript declarations. Use `tools` for exact lookup by MCP
+//! name or JavaScript path. The complete query grammar, ranking behavior, and custom backend
+//! contract are in the [`search` module][search module].
 //!
 //! `execute_code` accepts an async JavaScript function body. Top-level `await` is supported;
 //! use `return` to produce a JSON result:
@@ -346,6 +347,8 @@
 //! | [`error`] | Handle validation and execution error categories. |
 //! | [`search` module][search module] (`search` feature) | Use BM25F directly or implement a search backend. |
 
+#[cfg(feature = "search")]
+pub(crate) mod browse;
 pub mod catalog;
 pub mod config;
 pub mod error;
@@ -369,7 +372,8 @@ pub use handler::{CodeMode, CodeModeBuilder};
 #[cfg(feature = "templates")]
 pub use render::AskamaRenderer;
 pub use render::{
-    ConciseToolView, OutputRenderer, PlainTextRenderer, SearchConciseView, SearchDetailedView,
+    BrowseSubgroupView, BrowseToolView, BrowseToolsView, ConciseToolView, OutputRenderer,
+    PlainTextRenderer, SearchConciseView, SearchDetailedView,
 };
 #[cfg(feature = "quickjs")]
 pub use runtime::QuickJsExecutor;

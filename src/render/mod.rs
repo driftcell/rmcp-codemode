@@ -94,6 +94,49 @@ pub struct SearchDetailedView {
     pub execute_tool_name: String,
 }
 
+/// A subgroup row in a hierarchical browse response.
+#[derive(Debug, Clone)]
+pub struct BrowseSubgroupView {
+    /// Dotted subgroup path without the JavaScript root namespace.
+    pub path: String,
+    /// Number of visible descendant tools, excluding a leaf at the subgroup path itself.
+    pub count: usize,
+    /// Optional configured description looked up after Radix collapse.
+    pub description: Option<String>,
+    /// Up to five sorted child segment names.
+    pub children_preview: Vec<String>,
+    /// Number of additional child segment names omitted from the preview.
+    pub remaining_children: usize,
+}
+
+/// A direct tool row in a hierarchical browse response.
+#[derive(Debug, Clone)]
+pub struct BrowseToolView {
+    /// Dotted tool path without the JavaScript root namespace.
+    pub name: String,
+    /// First description sentence, truncated on a UTF-8 character boundary.
+    pub description: String,
+}
+
+/// View model passed to [`OutputRenderer::render_browse`].
+#[derive(Debug, Clone)]
+pub struct BrowseToolsView {
+    /// Collapsed group prefix, or `None` at the root.
+    pub prefix: Option<String>,
+    /// Total visible tools matched before entry truncation.
+    pub total_tools: usize,
+    /// Sorted subgroup entries after truncation.
+    pub subgroups: Vec<BrowseSubgroupView>,
+    /// Sorted direct tool entries after subgroup truncation.
+    pub tools: Vec<BrowseToolView>,
+    /// Total subgroup and direct-tool entries before truncation.
+    pub total_entries: usize,
+    /// Total entries displayed across both sections.
+    pub displayed_entries: usize,
+    /// Configured `search_tools` meta-tool name.
+    pub search_tool_name: String,
+}
+
 /// Pluggable conversion of search and execution outcomes into agent-facing text.
 ///
 /// Implementations must be `Send + Sync` and should produce deterministic, self-correcting text.
@@ -105,6 +148,13 @@ pub trait OutputRenderer: Send + Sync {
 
     /// Renders generated TypeScript declarations for detailed search results.
     fn render_search_detailed(&self, view: &SearchDetailedView) -> Result<String, CodeModeError>;
+
+    /// Renders one hierarchical browse level.
+    ///
+    /// The default implementation preserves compatibility with existing custom renderers.
+    fn render_browse(&self, view: &BrowseToolsView) -> Result<String, CodeModeError> {
+        render_browse_plain(view)
+    }
 
     /// Renders execution success or failure, captured logs, and result JSON.
     ///
@@ -140,6 +190,82 @@ pub(crate) fn format_result_json(result: &serde_json::Value, config: &RenderConf
         &json[..cut],
         json.len()
     )
+}
+
+fn render_browse_plain(view: &BrowseToolsView) -> Result<String, CodeModeError> {
+    let mut out = match &view.prefix {
+        Some(prefix) => format!("## Group: `{prefix}` ({} tools)\n", view.total_tools),
+        None => format!("## Tool Groups ({} tools)\n", view.total_tools),
+    };
+
+    if view.total_tools == 0 {
+        if let Some(prefix) = &view.prefix {
+            out.push_str(&format!("\nNo visible tools exist under `{prefix}`."));
+        } else {
+            out.push_str("\nNo visible tools are available.");
+        }
+        out.push_str(&format!(
+            " Call `{}` without `query` or `group` to view top-level groups.",
+            view.search_tool_name
+        ));
+        return Ok(out);
+    }
+
+    if !view.subgroups.is_empty() {
+        out.push_str("\n### Subgroups\n");
+        for group in &view.subgroups {
+            out.push_str(&format!("- `{}` ({})", group.path, group.count));
+            if let Some(description) = &group.description {
+                out.push_str(&format!(" — {description}"));
+            }
+            if !group.children_preview.is_empty() || group.remaining_children > 0 {
+                out.push_str(if group.description.is_some() { " (" } else { ": " });
+                for (index, child) in group.children_preview.iter().enumerate() {
+                    if index > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(&format!("`{child}`"));
+                }
+                if group.remaining_children > 0 {
+                    if !group.children_preview.is_empty() {
+                        out.push_str(", ");
+                    }
+                    out.push_str(&format!("+{}", group.remaining_children));
+                }
+                if group.description.is_some() {
+                    out.push(')');
+                }
+            }
+            out.push('\n');
+        }
+    }
+
+    if !view.tools.is_empty() {
+        out.push_str("\n### Tools\n");
+        for tool in &view.tools {
+            out.push_str(&format!("- `{}` — {}\n", tool.name, tool.description));
+        }
+    }
+
+    out.push('\n');
+    if view.displayed_entries < view.total_entries {
+        match &view.prefix {
+            Some(prefix) => out.push_str(&format!(
+                "Showing {} of {} entries under \"{prefix}\". Pass query to search or narrow group.",
+                view.displayed_entries, view.total_entries
+            )),
+            None => out.push_str(&format!(
+                "Showing {} of {} entries at the root. Pass query to search or narrow group.",
+                view.displayed_entries, view.total_entries
+            )),
+        }
+    } else {
+        out.push_str(&format!(
+            "Next step: call `{}` with `group: \"...\"` to drill down, or provide `query` to search.",
+            view.search_tool_name
+        ));
+    }
+    Ok(out)
 }
 
 /// Lightweight plain-text renderer available in every feature combination.

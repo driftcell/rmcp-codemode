@@ -61,6 +61,8 @@ use rmcp::service::{NotificationContext, RequestContext, RoleServer, Subscriptio
 use serde_json::{Map, Value};
 use tokio::sync::RwLock;
 
+#[cfg(feature = "search")]
+use crate::browse::{BrowseOutcome, browse, entry_is_browsable, root_most_group_descriptions};
 use crate::catalog::{Catalog, CatalogEntry, ValidationReport};
 use crate::config::{
     CatalogScope, CodeModeConfig, CodeModeConfigBuilder, ExecutionConfig, Exposure,
@@ -73,12 +75,12 @@ use crate::render::OutputRenderer;
 #[cfg(not(feature = "templates"))]
 use crate::render::PlainTextRenderer;
 #[cfg(feature = "search")]
-use crate::render::{ConciseToolView, SearchConciseView, SearchDetailedView};
+use crate::render::{BrowseToolsView, ConciseToolView, SearchConciseView, SearchDetailedView};
 #[cfg(feature = "quickjs")]
 use crate::runtime::QuickJsExecutor;
 use crate::runtime::{CodeExecutor, ExecuteCodeParams, ToolInvokeError, ToolInvoker};
 #[cfg(feature = "search")]
-use crate::search::{SearchQuery, SearchToolsParams, ToolSearcher};
+use crate::search::{SearchHit, SearchOutcome, SearchQuery, SearchToolsParams, ToolSearcher};
 
 /// Drop-in
 /// [`ServerHandler`](https://docs.rs/rmcp/3.13.0/rmcp/handler/server/trait.ServerHandler.html)
@@ -347,6 +349,19 @@ impl<S: ServerHandler> CodeMode<S> {
             None => SearchToolsParams::default(),
         };
 
+        let exact_lookup = params.tools.as_ref().is_some_and(|tools| !tools.is_empty());
+        let browse_mode =
+            !exact_lookup && params.query.as_deref().is_none_or(|query| query.trim().is_empty());
+        if browse_mode {
+            let outcome = browse(
+                catalog.entries.values(),
+                params.group.as_deref(),
+                params.limit,
+                &self.config,
+            );
+            return self.render_browse_outcome(catalog, outcome, params.limit);
+        }
+
         let format = params.format.unwrap_or(self.config.search.default_format);
         let outcome = catalog.searcher.search(&SearchQuery {
             query: params.query,
@@ -354,9 +369,65 @@ impl<S: ServerHandler> CodeMode<S> {
             tools: params.tools,
             limit: params.limit,
         });
+        self.render_search_outcome(catalog, outcome, format)
+    }
 
+    #[cfg(feature = "search")]
+    fn render_browse_outcome<'a>(
+        &self,
+        catalog: &Catalog,
+        outcome: BrowseOutcome<'a>,
+        limit: Option<usize>,
+    ) -> Result<CallToolResponse, McpError> {
+        match outcome {
+            BrowseOutcome::Inline(tools) => {
+                let outcome = Self::browse_search_outcome(tools, None);
+                self.render_search_outcome(catalog, outcome, crate::config::SearchFormat::Detailed)
+            }
+            BrowseOutcome::Flat(tools) => {
+                let limit = Some(limit.unwrap_or(self.config.browse_max_entries));
+                let outcome = Self::browse_search_outcome(tools, limit);
+                self.render_search_outcome(catalog, outcome, crate::config::SearchFormat::Concise)
+            }
+            BrowseOutcome::Level(view) => {
+                let rendered_text = self
+                    .renderer
+                    .render_browse(&view)
+                    .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+                let mut result = CallToolResult::success(vec![ContentBlock::text(rendered_text)]);
+                if self.config.render.include_structured_search_result {
+                    result.structured_content = Some(browse_structured_content(&view));
+                }
+                Ok(result.into())
+            }
+        }
+    }
+
+    #[cfg(feature = "search")]
+    fn browse_search_outcome(tools: Vec<&CatalogEntry>, limit: Option<usize>) -> SearchOutcome {
+        let total_matched = tools.len();
+        let mut hits: Vec<SearchHit> = tools
+            .into_iter()
+            .map(|entry| SearchHit {
+                mcp_name: entry.tool.name.to_string(),
+                js_path: entry.js_path.clone(),
+                score: 1.0,
+            })
+            .collect();
+        if let Some(limit) = limit {
+            hits.truncate(limit);
+        }
+        SearchOutcome { hits, total_matched, not_found: Vec::new(), resolved_group: None }
+    }
+
+    #[cfg(feature = "search")]
+    fn render_search_outcome(
+        &self,
+        catalog: &Catalog,
+        outcome: SearchOutcome,
+        format: crate::config::SearchFormat,
+    ) -> Result<CallToolResponse, McpError> {
         let available_groups: Vec<String> = catalog.top_level_groups.keys().cloned().collect();
-
         let rendered_text = match format {
             crate::config::SearchFormat::Concise => {
                 let matched: Vec<ConciseToolView> = outcome
@@ -391,11 +462,11 @@ impl<S: ServerHandler> CodeMode<S> {
                 };
                 self.renderer
                     .render_search_concise(&view)
-                    .map_err(|e| McpError::internal_error(e.to_string(), None))?
+                    .map_err(|error| McpError::internal_error(error.to_string(), None))?
             }
             crate::config::SearchFormat::Detailed => {
                 let hit_names: Vec<String> =
-                    outcome.hits.iter().map(|h| h.mcp_name.clone()).collect();
+                    outcome.hits.iter().map(|hit| hit.mcp_name.clone()).collect();
                 let dts = if hit_names.is_empty() {
                     String::new()
                 } else {
@@ -411,20 +482,20 @@ impl<S: ServerHandler> CodeMode<S> {
                 };
                 self.renderer
                     .render_search_detailed(&view)
-                    .map_err(|e| McpError::internal_error(e.to_string(), None))?
+                    .map_err(|error| McpError::internal_error(error.to_string(), None))?
             }
         };
 
-        let mut res = CallToolResult::success(vec![ContentBlock::text(rendered_text)]);
+        let mut result = CallToolResult::success(vec![ContentBlock::text(rendered_text)]);
         if self.config.render.include_structured_search_result {
-            res.structured_content = Some(serde_json::json!({
+            result.structured_content = Some(serde_json::json!({
                 "total_matched": outcome.total_matched,
                 "hits": outcome.hits,
                 "not_found": outcome.not_found,
                 "group": outcome.resolved_group,
             }));
         }
-        Ok(res.into())
+        Ok(result.into())
     }
 
     async fn handle_execute_code(
@@ -635,6 +706,10 @@ impl<S: ServerHandler> CodeModeBuilder<S> {
             .default_exposure(config.default_exposure)
             .catalog_scope(config.catalog_scope)
             .max_list_pages(config.max_list_pages)
+            .group_descriptions(config.group_descriptions)
+            .browse_inline_limit(config.browse_inline_limit)
+            .browse_max_entries(config.browse_max_entries)
+            .inject_instructions(config.inject_instructions)
             .meta_tools(config.meta_tools)
             .search(config.search)
             .execution(config.execution)
@@ -694,6 +769,51 @@ impl<S: ServerHandler> CodeModeBuilder<S> {
     #[must_use]
     pub fn max_list_pages(mut self, max_pages: usize) -> Self {
         self.config = self.config.max_list_pages(max_pages);
+        self
+    }
+
+    /// Adds or replaces a group description used by browsing and server instructions.
+    #[must_use]
+    pub fn group_description(
+        mut self,
+        prefix: impl Into<String>,
+        description: impl Into<String>,
+    ) -> Self {
+        self.config = self.config.group_description(prefix, description);
+        self
+    }
+
+    /// Adds or replaces group descriptions from an iterator.
+    #[must_use]
+    pub fn group_descriptions<I, K, V>(mut self, descriptions: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+    {
+        self.config = self.config.group_descriptions(descriptions);
+        self
+    }
+
+    /// Sets the small-match threshold for expanding browse results to full definitions.
+    /// Zero disables the short-circuit.
+    #[must_use]
+    pub fn browse_inline_limit(mut self, limit: usize) -> Self {
+        self.config = self.config.browse_inline_limit(limit);
+        self
+    }
+
+    /// Sets the default maximum number of entries displayed per browse level.
+    #[must_use]
+    pub fn browse_max_entries(mut self, limit: usize) -> Self {
+        self.config = self.config.browse_max_entries(limit);
+        self
+    }
+
+    /// Controls whether the top-level group overview is appended to server instructions.
+    #[must_use]
+    pub fn inject_instructions(mut self, enabled: bool) -> Self {
+        self.config = self.config.inject_instructions(enabled);
         self
     }
 
@@ -818,7 +938,7 @@ impl<S: ServerHandler> CodeMode<S> {
         #[cfg(feature = "search")]
         {
             format!(
-                "Code Mode is enabled. Use `{search}` to discover tools (supports keyword search and group globs like \"github.pr.*\"; pass format: \"detailed\" for full TypeScript declarations) and `{exec}` to run JavaScript calling `await {ns}.<group>.<tool>(args)` with `return {{ ... }}`.",
+                "Code Mode is enabled. Use `{search}` to discover tools (omit query to browse, pass group to drill down, or provide a keyword query; pass format: \"detailed\" for full TypeScript declarations) and `{exec}` to run JavaScript calling `await {ns}.<group>.<tool>(args)` with `return {{ ... }}`.",
                 search = self.config.meta_tools.search_tool_name,
                 exec = self.config.meta_tools.execute_tool_name,
                 ns = self.config.namespace,
@@ -834,14 +954,72 @@ impl<S: ServerHandler> CodeMode<S> {
         }
     }
 
+    #[cfg(feature = "search")]
+    fn group_overview_note(&self) -> String {
+        let search = &self.config.meta_tools.search_tool_name;
+        let roots = root_most_group_descriptions(&self.config.group_descriptions);
+        let mut lines = Vec::new();
+
+        if !roots.is_empty() {
+            let omitted = roots.len().saturating_sub(12);
+            lines.push(format!(
+                "Tool groups available via `{search}` (omit `query` to browse, or pass `group` to drill down):"
+            ));
+            for (prefix, description) in roots.into_iter().take(12) {
+                lines.push(format!("- `{prefix}`: {description}"));
+            }
+            if omitted > 0 {
+                lines.push(format!("...and {omitted} more groups"));
+            }
+        } else if matches!(self.config.catalog_scope, CatalogScope::Global)
+            && let Ok(guard) = self.global_catalog.try_read()
+            && let Some(catalog) = guard.as_ref()
+        {
+            let mut groups = BTreeMap::new();
+            for entry in
+                catalog.entries.values().filter(|entry| entry_is_browsable(entry, &self.config))
+            {
+                if let Some(group) = entry.path_segments.get(1)
+                    && entry.path_segments.len() > 2
+                {
+                    *groups.entry(group.clone()).or_insert(0_usize) += 1;
+                }
+            }
+            let omitted = groups.len().saturating_sub(12);
+            if !groups.is_empty() {
+                lines.push(format!(
+                    "Tool groups available via `{search}` (omit `query` to browse, or pass `group` to drill down):"
+                ));
+                for (group, count) in groups.into_iter().take(12) {
+                    lines.push(format!("- `{group}` ({count} tools)"));
+                }
+                if omitted > 0 {
+                    lines.push(format!("...and {omitted} more groups"));
+                }
+            }
+        }
+
+        if lines.is_empty() {
+            format!("Use `{search}` without `query` to browse visible tool groups.")
+        } else {
+            lines.join("\n")
+        }
+    }
+
     fn apply_code_mode_instructions(&self, instructions: Option<String>) -> Option<String> {
         if !self.config.meta_tools.append_server_instructions {
             return instructions;
         }
         let note = self.code_mode_note();
+        #[cfg(feature = "search")]
+        let note = if self.config.inject_instructions {
+            format!("{note}\n\n{}", self.group_overview_note())
+        } else {
+            note
+        };
         Some(match instructions {
-            Some(existing) if !existing.trim().is_empty() => format!("{existing}\n\n{note}"),
-            _ => note,
+            Some(existing) => format!("{existing}\n\n{note}"),
+            None => note,
         })
     }
 
@@ -860,6 +1038,29 @@ impl<S: ServerHandler> CodeMode<S> {
         result.instructions = self.apply_code_mode_instructions(result.instructions);
         result
     }
+}
+
+#[cfg(feature = "search")]
+fn browse_structured_content(view: &BrowseToolsView) -> Value {
+    serde_json::json!({
+        "mode": "browse",
+        "total_matched": view.total_tools,
+        "group": view.prefix.as_deref(),
+        "subgroups": view.subgroups.iter().map(|group| serde_json::json!({
+            "path": group.path,
+            "count": group.count,
+            "description": group.description,
+            "children_preview": group.children_preview,
+            "remaining_children": group.remaining_children,
+        })).collect::<Vec<_>>(),
+        "tools": view.tools.iter().map(|tool| serde_json::json!({
+            "name": tool.name,
+            "description": tool.description,
+        })).collect::<Vec<_>>(),
+        "total_entries": view.total_entries,
+        "displayed_entries": view.displayed_entries,
+        "truncated": view.displayed_entries < view.total_entries,
+    })
 }
 
 fn non_direct_tool_message(config: &CodeModeConfig, entry: &CatalogEntry) -> String {
@@ -952,7 +1153,7 @@ impl<S: ServerHandler> ServerHandler for CodeMode<S> {
     /// A cached global catalog provides the most complete answer. Otherwise this applies
     /// context-free exposure to the inner server's `get_tool` implementation and synthesizes
     /// meta-tools. For `PerRequest` and `Keyed`, it cannot reflect a tenant's exact tool set;
-    /// synthesized meta-tools consequently have no request-specific group hints or bindings.
+    /// synthesized meta-tools consequently have no request-specific bindings.
     fn get_tool(&self, name: &str) -> Option<Tool> {
         if matches!(self.config.catalog_scope, CatalogScope::Global)
             && let Ok(guard) = self.global_catalog.try_read()
@@ -972,7 +1173,7 @@ impl<S: ServerHandler> ServerHandler for CodeMode<S> {
         // cannot be rebuilt here. Use the same context-free exposure policy instead.
         #[cfg(feature = "search")]
         if name == self.config.meta_tools.search_tool_name {
-            return Some(crate::catalog::build_search_meta_tool(&self.config, &BTreeMap::new()));
+            return Some(crate::catalog::build_search_meta_tool(&self.config));
         }
         if name == self.config.meta_tools.execute_tool_name {
             return Some(crate::catalog::build_execute_meta_tool(&self.config, &[]));

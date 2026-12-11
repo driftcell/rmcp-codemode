@@ -60,6 +60,27 @@ use crate::error::ExecutionErrorKind;
 #[cfg(feature = "quickjs")]
 pub use quickjs::QuickJsExecutor;
 
+#[cfg(any(feature = "quickjs", feature = "search"))]
+pub(crate) fn read_only_allowed(annotations: Option<&ToolAnnotations>) -> bool {
+    annotations.and_then(|value| value.read_only_hint) == Some(true)
+}
+
+#[cfg(any(feature = "quickjs", feature = "search"))]
+pub(crate) fn explicitly_non_destructive(annotations: Option<&ToolAnnotations>) -> bool {
+    annotations.is_some_and(|value| {
+        value.read_only_hint == Some(true) || value.destructive_hint == Some(false)
+    })
+}
+
+#[cfg(feature = "search")]
+pub(crate) fn execution_policy_allows(
+    annotations: Option<&ToolAnnotations>,
+    config: &ExecutionConfig,
+) -> bool {
+    (!config.read_only_only || read_only_allowed(annotations))
+        && (!config.deny_destructive || explicitly_non_destructive(annotations))
+}
+
 /// Parameters accepted by the `execute_code` meta-tool.
 ///
 /// The wrapper evaluates `code` as the body of an async function. Use top-level `await` for

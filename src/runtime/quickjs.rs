@@ -49,6 +49,7 @@ use crate::runtime::console::ConsoleCollector;
 use crate::runtime::preprocess::preprocess_code;
 use crate::runtime::{
     CodeExecutor, ConsoleLevel, ExecuteError, ExecuteOutput, ToolBinding, ToolInvoker,
+    explicitly_non_destructive, read_only_allowed,
 };
 
 type SafeIntrinsics =
@@ -484,33 +485,22 @@ async fn invoke_tool_checked(
         ));
     };
 
-    if config.read_only_only {
-        let is_ro = binding.annotations.as_ref().and_then(|a| a.read_only_hint) == Some(true);
-        if !is_ro {
-            return Err((
-                ExecutionErrorKind::PolicyDenied,
-                format!(
-                    "tool '{mcp_name}' blocked by read_only_only sandbox policy (read_only_hint != true)"
-                ),
-            ));
-        }
+    if config.read_only_only && !read_only_allowed(binding.annotations.as_ref()) {
+        return Err((
+            ExecutionErrorKind::PolicyDenied,
+            format!(
+                "tool '{mcp_name}' blocked by read_only_only sandbox policy (read_only_hint != true)"
+            ),
+        ));
     }
 
-    if config.deny_destructive {
-        // Fail-closed per MCP spec: `destructiveHint` defaults to `true` when omitted,
-        // unless `readOnlyHint` is explicitly `true` or `destructiveHint` is explicitly `false`.
-        let explicitly_safe = binding
-            .annotations
-            .as_ref()
-            .is_some_and(|a| a.read_only_hint == Some(true) || a.destructive_hint == Some(false));
-        if !explicitly_safe {
-            return Err((
-                ExecutionErrorKind::PolicyDenied,
-                format!(
-                    "tool '{mcp_name}' blocked by deny_destructive sandbox policy (must declare read_only_hint=true or destructive_hint=false)"
-                ),
-            ));
-        }
+    if config.deny_destructive && !explicitly_non_destructive(binding.annotations.as_ref()) {
+        return Err((
+            ExecutionErrorKind::PolicyDenied,
+            format!(
+                "tool '{mcp_name}' blocked by deny_destructive sandbox policy (must declare read_only_hint=true or destructive_hint=false)"
+            ),
+        ));
     }
 
     let prev = tool_calls.fetch_add(1, Ordering::Relaxed);

@@ -6,7 +6,7 @@
 //!
 //! # Query modes
 //!
-//! [`SearchQuery`] and the `search_tools` parameters support four related modes:
+//! [`SearchQuery`] supports four related retrieval modes:
 //!
 //! | Input | Behavior |
 //! | --- | --- |
@@ -21,6 +21,11 @@
 //! [`SearchConfig::max_limit`](crate::SearchConfig::max_limit); [`SearchOutcome::total_matched`]
 //! remains the pre-truncation count. Exact and browse hits have score `1.0`; keyword hits use
 //! descending BM25F score with JS path as the deterministic tie-breaker.
+//!
+//! The synthesized `search_tools` meta-tool intercepts missing or blank queries before calling
+//! this backend. It browses the current catalog hierarchically, automatically expanding small
+//! groups and exact tool paths to detailed declarations. Non-empty queries retain the retrieval
+//! behavior above.
 //!
 //! # Standalone example
 //!
@@ -126,19 +131,23 @@ pub struct IndexedTool {
 #[derive(Debug, Default, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct SearchToolsParams {
     /// Keyword search query (BM25F). Also accepts glob patterns like `"github.pr.*"`.
-    /// Non-blank text with no searchable terms returns zero hits; omit it to browse.
+    /// Non-blank text with no searchable terms returns zero hits; omit it or pass whitespace to
+    /// hierarchically browse the selected group.
     #[serde(default)]
     pub query: Option<String>,
-    /// Restrict search to a group prefix or glob, e.g. `"github"`, `"github.pr"`, `"github.pr.*"`.
+    /// Restrict search or browsing to a group prefix or glob, e.g. `"github"`, `"github.pr.*"`,
+    /// or `"*.pr"`. Trailing globs are normalized to a segment-aware prefix in browse mode.
     #[serde(default)]
     pub group: Option<String>,
     /// Fetch exact tools by MCP name or JS path, bypassing fuzzy ranking.
     #[serde(default)]
     pub tools: Option<Vec<String>>,
-    /// Output verbosity: `"concise"` (default) or `"detailed"` (full `.d.ts`).
+    /// Output verbosity for keyword and exact lookup: `"concise"` (default) or `"detailed"`.
+    /// Small browse matches automatically use detailed output; larger levels use grouped Markdown.
     #[serde(default)]
     pub format: Option<SearchFormat>,
-    /// Maximum number of results. The built-in backend clamps this to `1..=max_limit`.
+    /// Maximum number of search results or displayed browse entries. The built-in keyword backend
+    /// clamps search limits to `1..=max_limit`; browse mode uses `browse_max_entries` by default.
     #[serde(default)]
     pub limit: Option<usize>,
 }

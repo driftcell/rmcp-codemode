@@ -27,6 +27,7 @@
 //! additionally require `search-zh`. Execution settings are a contract passed to custom executors
 //! even without `quickjs`.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -305,6 +306,25 @@ impl Default for NamespaceStrategy {
     }
 }
 
+pub(crate) fn normalize_group_key(raw: &str) -> String {
+    let mut key = raw.trim();
+    loop {
+        let stripped = if let Some(value) = key.strip_suffix(".**") {
+            value
+        } else if let Some(value) = key.strip_suffix(".*") {
+            value
+        } else if let Some(value) = key.strip_suffix('*') {
+            value
+        } else if let Some(value) = key.strip_suffix('.').or_else(|| key.strip_suffix('/')) {
+            value
+        } else {
+            break;
+        };
+        key = stripped;
+    }
+    key.to_string()
+}
+
 impl fmt::Debug for NamespaceStrategy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -384,7 +404,7 @@ impl Default for Bm25fWeights {
 
 /// Configuration for `search_tools` and the built-in BM25F index.
 ///
-/// Defaults are concise output, a limit of 10, a maximum limit of 30, group hints enabled,
+/// Defaults are concise output, a limit of 10, a maximum limit of 30,
 /// [`Bm25fWeights::default`], [`DEFAULT_STOP_WORDS`], [`DEFAULT_ZH_STOP_WORDS`], and no custom
 /// domain words. Use [`SearchConfig::builder`] to replace individual settings.
 ///
@@ -405,9 +425,11 @@ pub struct SearchConfig {
     pub default_limit: usize,
     /// Hard upper bound on `limit`. Zero is treated as one, including direct field mutation.
     pub max_limit: usize,
-    /// Whether to append searchable top-level group counts to the `search_tools` description.
+    /// Legacy group-hint switch retained for source compatibility.
     ///
-    /// Defaults to `true`. Hints are computed when the catalog is built.
+    /// Group discovery now belongs in server instructions and browse responses; the synthesized
+    /// `search_tools` description is always static. Use
+    /// [`CodeModeConfig::inject_instructions`] to control the instructions overview.
     pub inject_group_hints: bool,
     /// BM25F field weights and parameters.
     pub weights: Bm25fWeights,
@@ -487,7 +509,7 @@ impl SearchConfigBuilder {
         self
     }
 
-    /// Controls whether top-level group summaries are injected into `search_tools`'s description.
+    /// Retains the legacy group-hint setting without making the tool description dynamic.
     #[must_use]
     pub fn inject_group_hints(mut self, enable: bool) -> Self {
         self.inner.inject_group_hints = enable;
@@ -758,7 +780,7 @@ impl ExecutionConfigBuilder {
 /// Defaults to `search_tools` and `execute_code`, built-in descriptions, and appending a concise
 /// usage note to server instructions. Names should be distinct and must not collide with inner
 /// tool names: meta-tool names take precedence in `call_tool`, and no uniqueness validation is
-/// performed here. A custom search description may still receive generated group hints.
+/// performed here. Search descriptions remain static across catalog builds.
 #[derive(Debug, Clone)]
 pub struct MetaToolsConfig {
     /// Tool name for discovery (default `"search_tools"`).
@@ -788,9 +810,11 @@ impl Default for MetaToolsConfig {
 /// Output formatting, optional structured content, and rendered-result truncation.
 ///
 /// Structured-content flags default to `false`, JSON pretty-printing to `true`, and
-/// `max_result_bytes` to 64 KiB. Structured search content has `total_matched`, `hits`,
-/// `not_found`, and `group` fields; structured execution content is the complete
-/// [`ExecuteOutput`](crate::ExecuteOutput). Neither is truncated by `max_result_bytes`.
+/// `max_result_bytes` to 64 KiB. Structured keyword/exact search content has `total_matched`,
+/// `hits`, `not_found`, and `group` fields. Hierarchical browse responses instead include `mode`,
+/// visible `subgroups` and `tools`, entry counts, and truncation state. Structured execution
+/// content is the complete [`ExecuteOutput`](crate::ExecuteOutput). None is truncated by
+/// `max_result_bytes`.
 #[derive(Debug, Clone)]
 pub struct RenderConfig {
     /// Whether to attach the full `ExecuteOutput` as `CallToolResult::structured_content`.
@@ -927,8 +951,9 @@ impl ExposureRule {
 ///
 /// The defaults are root namespace `tools`, dot-delimited groups,
 /// [`Exposure::CODE_MODE_ONLY`], no overrides, [`CatalogScope::Global`], at most 100 inner
-/// `list_tools` pages, and the defaults of [`MetaToolsConfig`], [`SearchConfig`],
-/// [`ExecutionConfig`], and [`RenderConfig`]. Prefer [`CodeModeConfig::builder`] or the more
+/// `list_tools` pages, no group descriptions, a browse inline limit of 5, at most 20 browse
+/// entries, instruction injection enabled, and the defaults of [`MetaToolsConfig`],
+/// [`SearchConfig`], [`ExecutionConfig`], and [`RenderConfig`]. Prefer [`CodeModeConfig::builder`] or the more
 /// convenient [`CodeModeBuilder`](crate::CodeModeBuilder) for construction.
 ///
 /// Exposure precedence is last matching override, then tool metadata, then `default_exposure`.
@@ -951,6 +976,18 @@ pub struct CodeModeConfig {
     /// The builder clamps this to at least one. The limit bounds work against misbehaving
     /// pagination; once it is reached, later cursor pages are not included in that catalog.
     pub max_list_pages: usize,
+    /// Descriptions for group prefixes, keyed by their dotted JavaScript path without the root.
+    ///
+    /// Keys are normalized by builders and iterated deterministically. Descriptions are used by
+    /// hierarchical browsing and the optional top-level server-instructions overview.
+    pub group_descriptions: BTreeMap<String, String>,
+    /// Maximum number of visible tools that browse mode expands directly to full definitions.
+    /// Zero disables this short-circuit. Defaults to 5.
+    pub browse_inline_limit: usize,
+    /// Default maximum number of subgroup and tool entries shown per browse level. Defaults to 20.
+    pub browse_max_entries: usize,
+    /// Whether to append the top-level group overview to server instructions. Defaults to `true`.
+    pub inject_instructions: bool,
     /// Meta-tool naming and instructions configuration.
     pub meta_tools: MetaToolsConfig,
     /// BM25F search configuration.
@@ -970,6 +1007,10 @@ impl Default for CodeModeConfig {
             exposure_overrides: Vec::new(),
             catalog_scope: CatalogScope::Global,
             max_list_pages: 100,
+            group_descriptions: BTreeMap::new(),
+            browse_inline_limit: 5,
+            browse_max_entries: 20,
+            inject_instructions: true,
             meta_tools: MetaToolsConfig::default(),
             search: SearchConfig::default(),
             execution: ExecutionConfig::default(),
@@ -1045,6 +1086,54 @@ impl CodeModeConfigBuilder {
     #[must_use]
     pub fn max_list_pages(mut self, max_pages: usize) -> Self {
         self.inner.max_list_pages = max_pages.max(1);
+        self
+    }
+
+    /// Adds or replaces a group description. Trailing glob and separator characters are removed.
+    #[must_use]
+    pub fn group_description(
+        mut self,
+        prefix: impl Into<String>,
+        description: impl Into<String>,
+    ) -> Self {
+        let key = normalize_group_key(&prefix.into());
+        self.inner.group_descriptions.insert(key, description.into());
+        self
+    }
+
+    /// Adds or replaces group descriptions from an iterator.
+    #[must_use]
+    pub fn group_descriptions<I, K, V>(mut self, descriptions: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+    {
+        for (prefix, description) in descriptions {
+            self = self.group_description(prefix, description);
+        }
+        self
+    }
+
+    /// Sets the small-match threshold for expanding browse results to full definitions.
+    /// Zero disables the short-circuit.
+    #[must_use]
+    pub fn browse_inline_limit(mut self, limit: usize) -> Self {
+        self.inner.browse_inline_limit = limit;
+        self
+    }
+
+    /// Sets the default maximum number of entries displayed per browse level.
+    #[must_use]
+    pub fn browse_max_entries(mut self, limit: usize) -> Self {
+        self.inner.browse_max_entries = limit;
+        self
+    }
+
+    /// Controls whether the top-level group overview is appended to server instructions.
+    #[must_use]
+    pub fn inject_instructions(mut self, enabled: bool) -> Self {
+        self.inner.inject_instructions = enabled;
         self
     }
 
