@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/driftcell/rmcp-codemode/compare/v0.2.1...v0.3.0) - 2026-12-11
+
+### Added
+
+- *(search)* add grouped progressive-disclosure browsing ([#22](https://github.com/driftcell/rmcp-codemode/pull/22))
+
 ## [0.2.1](https://github.com/driftcell/rmcp-codemode/compare/v0.2.0...v0.2.1) - 2026-12-10
 
 ### Fixed
