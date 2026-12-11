@@ -1,6 +1,9 @@
 #[cfg(feature = "templates")]
 use rmcp_codemode::AskamaRenderer;
-use rmcp_codemode::{OutputRenderer, PlainTextRenderer, SearchConciseView, SearchDetailedView};
+use rmcp_codemode::{
+    BrowseSubgroupView, BrowseToolView, BrowseToolsView, OutputRenderer, PlainTextRenderer,
+    SearchConciseView, SearchDetailedView,
+};
 
 fn concise_view(group: Option<&str>) -> SearchConciseView {
     SearchConciseView {
@@ -22,6 +25,27 @@ fn detailed_view() -> SearchDetailedView {
         not_found: vec!["missing.tool".into()],
         available_groups: vec!["github".into(), "gmail".into()],
         execute_tool_name: "execute_code".into(),
+    }
+}
+
+fn browse_view() -> BrowseToolsView {
+    BrowseToolsView {
+        prefix: Some("github".into()),
+        total_tools: 7,
+        subgroups: vec![BrowseSubgroupView {
+            path: "github.pr".into(),
+            count: 6,
+            description: Some("Pull requests".into()),
+            children_preview: vec!["close".into(), "create".into(), "diff".into()],
+            remaining_children: 3,
+        }],
+        tools: vec![BrowseToolView {
+            name: "github.whoami".into(),
+            description: "Show the current user.".into(),
+        }],
+        total_entries: 2,
+        displayed_entries: 2,
+        search_tool_name: "search_tools".into(),
     }
 }
 
@@ -70,4 +94,16 @@ fn plaintext_empty_detailed_matches_askama() {
     );
     #[cfg(feature = "templates")]
     assert_eq!(AskamaRenderer.render_search_detailed(&view).unwrap(), plain);
+}
+
+#[test]
+fn plaintext_browse_matches_askama() {
+    let view = browse_view();
+    let plain = PlainTextRenderer.render_browse(&view).unwrap();
+    assert_eq!(
+        plain,
+        "## Group: `github` (7 tools)\n\n### Subgroups\n- `github.pr` (6) — Pull requests (`close`, `create`, `diff`, +3)\n\n### Tools\n- `github.whoami` — Show the current user.\n\nNext step: call `search_tools` with `group: \"...\"` to drill down, or provide `query` to search."
+    );
+    #[cfg(feature = "templates")]
+    assert_eq!(AskamaRenderer.render_browse(&view).unwrap(), plain);
 }

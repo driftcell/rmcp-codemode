@@ -9,7 +9,8 @@ use askama::Template;
 use crate::config::RenderConfig;
 use crate::error::CodeModeError;
 use crate::render::{
-    ConciseToolView, OutputRenderer, SearchConciseView, SearchDetailedView, format_result_json,
+    BrowseSubgroupView, BrowseToolView, BrowseToolsView, ConciseToolView, OutputRenderer,
+    SearchConciseView, SearchDetailedView, format_result_json,
 };
 use crate::runtime::{ConsoleEntry, ExecuteOutput};
 
@@ -34,6 +35,18 @@ struct SearchDetailedTemplate<'a> {
     not_found: &'a [String],
     available_groups: &'a [String],
     execute_tool_name: &'a str,
+}
+
+#[derive(Template)]
+#[template(path = "browse_tools.md", escape = "none")]
+struct BrowseToolsTemplate<'a> {
+    prefix: Option<&'a str>,
+    total_tools: usize,
+    subgroups: &'a [BrowseSubgroupView],
+    tools: &'a [BrowseToolView],
+    total_entries: usize,
+    displayed_entries: usize,
+    search_tool_name: &'a str,
 }
 
 #[derive(Template)]
@@ -82,6 +95,19 @@ impl OutputRenderer for AskamaRenderer {
             not_found: &view.not_found,
             available_groups: &view.available_groups,
             execute_tool_name: &view.execute_tool_name,
+        };
+        tpl.render().map_err(|e| CodeModeError::Render(e.to_string()))
+    }
+
+    fn render_browse(&self, view: &BrowseToolsView) -> Result<String, CodeModeError> {
+        let tpl = BrowseToolsTemplate {
+            prefix: view.prefix.as_deref(),
+            total_tools: view.total_tools,
+            subgroups: &view.subgroups,
+            tools: &view.tools,
+            total_entries: view.total_entries,
+            displayed_entries: view.displayed_entries,
+            search_tool_name: &view.search_tool_name,
         };
         tpl.render().map_err(|e| CodeModeError::Render(e.to_string()))
     }
