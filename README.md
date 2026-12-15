@@ -1,5 +1,9 @@
 # `rmcp-codemode`
 
+> [!WARNING]
+> **This project is deprecated and will no longer be developed.**
+> All Code Mode functionality is now available in [`driftcell/rmcp-router`](https://github.com/driftcell/rmcp-router), which is the recommended replacement for existing and new projects. Thank you to everyone who used, tested, and contributed to `rmcp-codemode`—we hope to see you over at `rmcp-router`!
+
 Minimal-intrusion **Code Mode** middleware for [`rmcp`](https://crates.io/crates/rmcp) 3.x MCP servers.
 
 **[Read the complete API and usage guide on docs.rs](https://docs.rs/rmcp-codemode)** for feature selection, exposure and caching, search, Chinese segmentation, execution, security, and extension traits.
